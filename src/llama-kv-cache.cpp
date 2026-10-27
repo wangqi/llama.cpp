@@ -165,6 +165,8 @@ llama_kv_cache::llama_kv_cache(
 
     // upstream dropped the n_pad constructor parameter; 256 is the cell padding get_n_kv() uses // wangqi modified 2026-12-08
     const uint32_t tier_cells = GGML_PAD(n_kv_vram_cells, 256u);
+    // tier buffer type -> the plain device buffer type, used when the tiered allocation fails
+    std::map<ggml_backend_buffer_type_t, ggml_backend_buffer_type_t> tier_fallback;
     if (tier_cells > 0 && tier_cells < kv_size) {
         LLAMA_LOG_INFO("%s: tiered KV: cells [0, %u) in VRAM, [%u, %u) in host memory\n",
                 __func__, tier_cells, tier_cells, kv_size);
@@ -247,6 +249,7 @@ llama_kv_cache::llama_kv_cache(
                     snprintf(tag, sizeof(tag), "kv%p_l%u", (void *) this, il);
                     ggml_backend_buffer_type_t tb = fn(dev_idx, (double) tier_cells / (double) kv_size, 2, tag);
                     if (tb) {
+                        tier_fallback[tb] = buft;
                         buft = tb;
                     }
                 }
@@ -308,7 +311,23 @@ llama_kv_cache::llama_kv_cache(
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
-        ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+        ggml_backend_buffer_t buf = nullptr;
+        // PrismML's tiered-KV fallback, ported onto upstream's llama_memory_bufs: emplace() throws on a failed
+        // allocation, so a tiered buffer is allocated here first and the plain device buffer is the fallback // wangqi modified 2026-12-08
+        const auto it = tier_fallback.find(buft);
+        if (it != tier_fallback.end() && !ctxs_bufs.no_alloc) {
+            ggml_backend_buffer_ptr tbuf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+            if (tbuf) {
+                ggml_backend_buffer_clear(tbuf.get(), 0);
+                ctxs_bufs.bufs.emplace_back(std::move(ctx), std::move(tbuf));
+                buf = ctxs_bufs.bufs.back().second.get();
+            } else {
+                LLAMA_LOG_WARN("%s: the tiered KV buffer could not be allocated, using the plain device buffer (the whole cache in VRAM)\n", __func__);
+                buf = ctxs_bufs.emplace(std::move(ctx), it->second, "kv cache");
+            }
+        } else {
+            buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+        }
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
     }
