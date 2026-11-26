@@ -9,4 +9,7 @@
 // ordinary mat-mul dispatch.
 bool ggml_sycl_op_fwht(ggml_backend_sycl_context & ctx, const ggml_tensor * src, ggml_tensor * dst);
 
+// true if ggml_sycl_op_fwht() can serve dst; it takes any row count, so src1 may broadcast over ne[3]
+bool ggml_sycl_fwht_supported(const ggml_tensor * dst);
+
 #endif  // GGML_SYCL_FWHT_HPP
