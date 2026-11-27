@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -163,14 +164,39 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // tiered KV (n_kv_vram_cells): tier_off is the reason when a layer does not use it
     // upstream dropped the n_pad constructor parameter; 256 is the cell padding get_n_kv() uses // wangqi modified 2026-12-08
-    const uint32_t tier_cells = GGML_PAD(n_kv_vram_cells, 256u);
-    // tier buffer type -> the plain device buffer type, used when the tiered allocation fails
-    std::map<ggml_backend_buffer_type_t, ggml_backend_buffer_type_t> tier_fallback;
-    if (tier_cells > 0 && tier_cells < kv_size) {
-        LLAMA_LOG_INFO("%s: tiered KV: cells [0, %u) in VRAM, [%u, %u) in host memory\n",
-                __func__, tier_cells, tier_cells, kv_size);
+    tier_cells = n_kv_vram_cells < kv_size ? GGML_PAD(n_kv_vram_cells, 256u) : kv_size;
+    const char * tier_off = nullptr;
+    uint32_t n_tier_layers = 0;
+    uint32_t n_own_layers  = 0;
+    if (n_kv_vram_cells == 0) {
+        tier_off = "n_kv_vram_cells is 0"; // not logged
+    } else if (tier_cells >= kv_size) {
+        tier_off = "the VRAM cells cover the whole cache";
+    } else if (!offload) {
+        tier_off = "the KV cache is not offloaded";
+    } else if (v_trans) {
+        tier_off = "it needs flash attention (-fa on)";
+    } else if (n_stream > 1) {
+        tier_off = "it needs a unified KV cache (--kv-unified) or one sequence";
+    } else if (is_mla) {
+        tier_off = "MLA caches are not supported";
+    } else if (type_k != type_v) {
+        tier_off = "the K and V cache types are different";
+    } else {
+        // the staging buffers are for one device with one stream
+        std::set<ggml_backend_dev_t> devs;
+        for (uint32_t il = 0; il < n_layer; il++) {
+            if (hparams.has_kv(il) && (!filter || filter(il)) && ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                devs.insert(model.dev_layer(il));
+            }
+        }
+        if (devs.size() > 1) {
+            tier_off = "the layers are on more than one device";
+        }
     }
+    const bool tier_on = tier_off == nullptr;
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -234,9 +260,8 @@ llama_kv_cache::llama_kv_cache(
             // window can exceed VRAM and the extra positions cost PCIe reads only once a sequence reaches
             // them. Kernels are unchanged and results are identical to an all-VRAM cache. Backends without
             // ggml_backend_cuda_tier_buffer_type (or without VMM) keep the ordinary device buffer.
-            if (tier_cells > 0 && tier_cells < kv_size && n_stream == 1 && !is_mla &&
-                    n_embd_k_gqa == n_embd_v_gqa && type_k == type_v) {
-                using tier_fn_t = ggml_backend_buffer_type_t (*)(int, double, int, const char *);
+            if (tier_on) {
+                using tier_fn_t = ggml_backend_buffer_type_t (*)(int, double, int, const char *, const char *);
                 ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
                 auto * fn = reg ? (tier_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_tier_buffer_type") : nullptr;
                 const char * dn = ggml_backend_dev_name(dev);
@@ -244,17 +269,25 @@ llama_kv_cache::llama_kv_cache(
                 if (dn && strncmp(dn, "CUDA", 4) == 0) {
                     dev_idx = atoi(dn + 4);
                 }
-                if (fn && dev_idx >= 0) {
-                    char tag[32];
-                    snprintf(tag, sizeof(tag), "kv%p_l%u", (void *) this, il);
-                    ggml_backend_buffer_type_t tb = fn(dev_idx, (double) tier_cells / (double) kv_size, 2, tag);
-                    if (tb) {
-                        tier_fallback[tb] = buft;
-                        buft = tb;
-                    }
+                ggml_backend_buffer_type_t tb = nullptr;
+                if (fn && dev_idx >= 0 && n_embd_k_gqa == n_embd_v_gqa) {
+                    // one staging group for each cache: two caches can run at the same time
+                    char group[32];
+                    char tag[16];
+                    snprintf(group, sizeof(group), "kv%p", (void *) this);
+                    snprintf(tag, sizeof(tag), "l%u", il);
+                    tb = fn(dev_idx, (double) tier_cells / (double) kv_size, 2, group, tag);
+                }
+                if (tb) {
+                    tier_bufts[tb] = buft;
+                    buft = tb;
+                    n_tier_layers++;
+                } else {
+                    tier_off = n_embd_k_gqa != n_embd_v_gqa ? "K and V have different sizes" : "the layer is not on a CUDA device with VMM";
                 }
             }
         }
+        n_own_layers++;
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
@@ -312,24 +345,46 @@ llama_kv_cache::llama_kv_cache(
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = nullptr;
-        // PrismML's tiered-KV fallback, ported onto upstream's llama_memory_bufs: emplace() throws on a failed
+        // PrismML's tiered-KV allocation, ported onto upstream's llama_memory_bufs: emplace() throws on a failed
         // allocation, so a tiered buffer is allocated here first and the plain device buffer is the fallback // wangqi modified 2026-12-08
-        const auto it = tier_fallback.find(buft);
-        if (it != tier_fallback.end() && !ctxs_bufs.no_alloc) {
+        const auto it = tier_bufts.find(buft);
+        if (it != tier_bufts.end() && !ctxs_bufs.no_alloc) {
             ggml_backend_buffer_ptr tbuf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
             if (tbuf) {
+                // the tiered buffer has two equal parts: K must fill the first part and V the second part
+                ggml_tensor * k = ggml_get_first_tensor(ctx.get());
+                ggml_tensor * v = ggml_get_next_tensor(ctx.get(), k);
+                GGML_ASSERT(ggml_nbytes(k) == ggml_nbytes(v));
+                GGML_ASSERT((char *) k->data == (char *) ggml_backend_buffer_get_base(tbuf.get()));
+                GGML_ASSERT((char *) v->data == (char *) k->data + ggml_backend_buffer_get_size(tbuf.get())/2);
+
                 ggml_backend_buffer_clear(tbuf.get(), 0);
                 ctxs_bufs.bufs.emplace_back(std::move(ctx), std::move(tbuf));
                 buf = ctxs_bufs.bufs.back().second.get();
             } else {
-                LLAMA_LOG_WARN("%s: the tiered KV buffer could not be allocated, using the plain device buffer (the whole cache in VRAM)\n", __func__);
+                // the whole layer goes in VRAM
                 buf = ctxs_bufs.emplace(std::move(ctx), it->second, "kv cache");
+                tier_off = "the tiered buffer could not be allocated";
+                n_tier_layers--;
             }
         } else {
             buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
         }
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    if (n_kv_vram_cells > 0) {
+        if (n_tier_layers > 0) {
+            LLAMA_LOG_INFO("%s: tiered KV: cells [0, %u) in VRAM, [%u, %u) in host memory (%u of %u layers)\n",
+                    __func__, tier_cells, tier_cells, kv_size, n_tier_layers, n_own_layers);
+        }
+        if (tier_off && n_tier_layers < n_own_layers) {
+            // a cache that fits in the VRAM cells is not a fault
+            llama_log_internal(tier_cells >= kv_size ? GGML_LOG_LEVEL_INFO : GGML_LOG_LEVEL_WARN,
+                    "%s: tiered KV: n_kv_vram_cells = %u is not applied to %u of %u layers: %s\n",
+                    __func__, n_kv_vram_cells, n_own_layers - n_tier_layers, n_own_layers, tier_off);
+        }
     }
 
     {
@@ -779,6 +834,32 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     auto ret = ctxs_bufs.memory_breakdown();
+
+    // PrismML's tiered-KV accounting, ported onto upstream's llama_memory_bufs::memory_breakdown(): every tiered
+    // layer has its own buffer type, so its entry in ret is that layer's size // wangqi modified 2026-12-08
+    ggml_backend_buffer_type_t buft_stage = nullptr;
+    size_t                     size_stage = 0;
+    for (const auto & [buft, buft_plain] : tier_bufts) {
+        GGML_UNUSED(buft_plain);
+        const auto it = ret.find(buft);
+        if (it == ret.end()) {
+            continue; // the layer fell back to the plain device buffer
+        }
+        // tiered KV: only the VRAM head is device memory, the tail is host memory
+        const size_t size      = it->second;
+        const size_t size_host = size - (size_t) ((double) size*tier_cells/get_size());
+        it->second -= size_host;
+        ret[ggml_backend_cpu_buffer_type()] += size_host;
+        if (size_host > size_stage) {
+            size_stage = size_host;
+            buft_stage = buft;
+        }
+    }
+
+    // tiered KV: the VRAM staging buffers of the cache hold the host tail of one layer
+    if (buft_stage) {
+        ret[buft_stage] += size_stage;
+    }
 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;
