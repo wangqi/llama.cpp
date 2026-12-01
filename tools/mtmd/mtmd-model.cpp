@@ -1247,6 +1247,16 @@ struct mtmd_model_loader {
                         // unlimited-ocr shares the v1 projector but tiles up to 32
                         get_u32(KEY_PREPROC_MIN_TILES, hparams.preproc_min_tiles, false);
                         get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);
+                        // Unlimited-SVG: one global view at preproc_image_size (2048) and no tiles (max_tiles 0);
+                        // older DeepSeek-OCR GGUFs carry no such key and keep the 1024 view
+                        // wangqi modified 2026-12-01
+                        int global_view_size = 0;
+                        get_u32(KEY_PREPROC_IMAGE_SIZE, global_view_size, false);
+                        if (global_view_size > 0) {
+                            hparams.image_size        = global_view_size;
+                            hparams.warmup_image_size = global_view_size;
+                            model.max_nodes = 32768; // chunked SAM global attention adds nodes
+                        }
                         GGML_ASSERT(hparams.preproc_min_tiles >= 0
                                     && hparams.preproc_min_tiles <= hparams.preproc_max_tiles
                                     && hparams.preproc_max_tiles <= 256);

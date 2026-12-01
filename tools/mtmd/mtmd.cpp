@@ -1382,6 +1382,12 @@ struct mtmd_context {
             case PROJECTOR_TYPE_DEEPSEEKOCR2:
                 {
                     img_end = "\n"; // prevent empty batch on llama-server
+                    // Unlimited-SVG (no tiles) was trained on "<image> SVG:" with no newline after the image;
+                    // the extra "\n" token changes the output. Its prompt always follows the image, so no
+                    // empty batch. // wangqi modified 2026-12-01
+                    if (models.v->hparams.preproc_max_tiles == 0) {
+                        img_end = "";
+                    }
                     image_preproc = std::make_unique<mtmd_image_preprocessor_deepseekocr>(models.v.get());
                     ov_img_first = false;
                 } break;

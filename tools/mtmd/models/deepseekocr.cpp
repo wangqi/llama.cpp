@@ -50,6 +50,9 @@ static ggml_tensor * window_unpartition(ggml_context * ctx0,
     return cur;
 }
 
+// per-chunk budget for the SAM global-attention relative-position mask (f32 bytes) // wangqi modified 2026-12-01
+static constexpr size_t DEEPSEEKOCR_ATTN_MASK_BUDGET = 256u * 1024u * 1024u;
+
 static ggml_tensor * get_rel_pos(ggml_context * ctx0,
                                  ggml_tensor *  rel_pos,  // [L, C]
                                  ggml_tensor *  indices,  // [q_size, k_size]
@@ -205,20 +208,71 @@ ggml_tensor * mtmd_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
                               ggml_cont(ctx0, ggml_permute(ctx0, qr, 0, 2, 1, 3))); // [B*n_heads, W, H, W]
             rw   = ggml_cont(ctx0, ggml_permute(ctx0, rw, 0, 2, 1, 3)); // [B*n_heads, H, W, W]
             rw   = ggml_reshape_4d(ctx0, rw, W, 1, W * H, n_heads * B);
-            rw   = ggml_repeat_4d(ctx0, rw, W, H, W * H, n_heads * B);
             rh   = ggml_mul_mat(ctx0, rh, qr); // [B*n_heads, H, W, H]
             rh   = ggml_reshape_4d(ctx0, rh, 1, H, W * H, n_heads * B);
-            mask = ggml_add(ctx0, rw, rh); // [B*n_heads, H*W, H, W]
-            mask = ggml_reshape_4d(ctx0, mask, W * H, W * H, n_heads, B);
-            // casting mask to F16 only required when flash-attn is enabled
-            if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
-                mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
-            }
-
             const float scale = 1.0f / sqrtf(static_cast<float>(d_heads));
 
-            cur = build_attn(layer.o_w, layer.o_b, Q, K, V, mask, scale,
-                             il); // [B, H*W, n_embd]
+            // Unlimited-SVG runs one 2048 global view: H*W = 16384 queries, so the dense relative-position
+            // mask is n_heads * 16384^2 floats (12.9 GB) per global layer. Split the queries into chunks
+            // whose mask fits a fixed budget; the graph is unchanged when the whole mask already fits.
+            // wangqi modified 2026-12-01
+            const int64_t n_q        = W * H;
+            const size_t  mask_bytes = (size_t) n_q * (size_t) n_q * (size_t) (n_heads * B) * sizeof(float);
+            int64_t       n_chunks   = 1;
+            while (mask_bytes / (size_t) n_chunks > DEEPSEEKOCR_ATTN_MASK_BUDGET && n_q % (n_chunks * 2) == 0) {
+                n_chunks *= 2;
+            }
+
+            if (n_chunks == 1) {
+                rw   = ggml_repeat_4d(ctx0, rw, W, H, W * H, n_heads * B);
+                mask = ggml_add(ctx0, rw, rh); // [B*n_heads, H*W, H, W]
+                mask = ggml_reshape_4d(ctx0, mask, W * H, W * H, n_heads, B);
+                // casting mask to F16 only required when flash-attn is enabled
+                if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
+                    mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+                }
+
+                cur = build_attn(layer.o_w, layer.o_b, Q, K, V, mask, scale,
+                                 il); // [B, H*W, n_embd]
+            } else {
+                // chunked path: rw/rh are taken before the repeat, so only one chunk's mask is ever live
+                // wangqi modified 2026-12-01
+                GGML_ASSERT(B == 1);
+                const int64_t n_rows = n_q / n_chunks;
+                std::vector<ggml_tensor *> outs;
+                for (int64_t c = 0; c < n_chunks; c++) {
+                    const int64_t q0   = c * n_rows;
+                    ggml_tensor * rw_c = ggml_view_4d(ctx0, rw, W, 1, n_rows, n_heads * B,
+                                                      rw->nb[1], rw->nb[2], rw->nb[3], q0 * rw->nb[2]);
+                    rw_c = ggml_repeat_4d(ctx0, ggml_cont(ctx0, rw_c), W, H, n_rows, n_heads * B);
+                    ggml_tensor * rh_c = ggml_view_4d(ctx0, rh, 1, H, n_rows, n_heads * B,
+                                                      rh->nb[1], rh->nb[2], rh->nb[3], q0 * rh->nb[2]);
+                    ggml_tensor * mask_c = ggml_add(ctx0, rw_c, ggml_cont(ctx0, rh_c));
+                    mask_c = ggml_reshape_4d(ctx0, mask_c, n_q, n_rows, n_heads, B);
+                    if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
+                        mask_c = ggml_cast(ctx0, mask_c, GGML_TYPE_F16);
+                    }
+                    ggml_tensor * Q_c = ggml_view_4d(ctx0, Q, d_heads, n_heads, n_rows, B,
+                                                     Q->nb[1], Q->nb[2], Q->nb[3], q0 * Q->nb[2]);
+                    ggml_tensor * out_c = build_attn(nullptr, nullptr, ggml_cont(ctx0, Q_c), K, V, mask_c, scale,
+                                                     il); // [n_embd, n_rows]
+                    outs.push_back(out_c);
+                }
+                // pairwise concat keeps the copying at n log n rather than n^2
+                while (outs.size() > 1) {
+                    std::vector<ggml_tensor *> merged;
+                    for (size_t i = 0; i + 1 < outs.size(); i += 2) {
+                        merged.push_back(ggml_concat(ctx0, outs[i], outs[i + 1], 1));
+                    }
+                    if (outs.size() % 2 == 1) {
+                        merged.push_back(outs.back());
+                    }
+                    outs.swap(merged);
+                }
+                cur = outs[0];
+                cur = build_mm(layer.o_w, cur);
+                cur = ggml_add(ctx0, cur, layer.o_b);
+            }
             cur = ggml_reshape_4d(ctx0, ggml_cont(ctx0, cur), n_embd, W, H, B);
         }
 

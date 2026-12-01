@@ -22,6 +22,9 @@ from .qwen import QwenModel
 class DeepseekOCRVisionModel(MmprojModel):
     # HF dynamic_preprocess() max_num, which differs per model
     preproc_max_tiles = 9
+    # Unlimited-SVG: min_tiles 0 + a global-view size (2048) instead of the loader's 1024 # wangqi modified 2026-12-01
+    preproc_min_tiles = 2
+    preproc_image_size: int | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -47,8 +50,10 @@ class DeepseekOCRVisionModel(MmprojModel):
         # @bluebread: there's no window_size in config but just add it here anyway
         self.gguf_writer.add_vision_window_size(self.hparams.get("window_size", 14))
 
-        self.gguf_writer.add_vision_preproc_min_tiles(2)
+        self.gguf_writer.add_vision_preproc_min_tiles(self.preproc_min_tiles)
         self.gguf_writer.add_vision_preproc_max_tiles(self.preproc_max_tiles)
+        if self.preproc_image_size is not None:  # wangqi modified 2026-12-01
+            self.gguf_writer.add_vision_preproc_image_size(self.preproc_image_size)
 
         # SAM configuration
         sam_hparams = hparams['sam']
@@ -104,6 +109,38 @@ class DeepseekOCRVisionModel(MmprojModel):
 @ModelBase.example("baidu/Unlimited-OCR")
 class UnlimitedOCRVisionModel(DeepseekOCRVisionModel):
     preproc_max_tiles = 32
+
+
+# Unlimited-SVG redraws an image as SVG from ONE 2048x2048 global view with no tiles
+# (upstream infer: base_size=image_size=2048, crop_mode=False). # wangqi modified 2026-12-01
+@ModelBase.register("UnlimitedSVGForCausalLM")
+@ModelBase.example("baidu/Unlimited-SVG")
+class UnlimitedSVGVisionModel(DeepseekOCRVisionModel):
+    preproc_min_tiles = 0
+    preproc_max_tiles = 0
+    preproc_image_size = 2048
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # The input is always one 2048 view, so bake the position embeddings at that size with upstream's
+        # exact resize (F.interpolate bicubic, antialias=True). ggml has no antialiased bicubic (its kernel
+        # differs: 3.8% relative error on the CLIP table), and the graph then skips its own resize.
+        # wangqi modified 2026-12-01
+        side = self.preproc_image_size // 16  # SAM patch grid: 128
+        if name.endswith("sam_model.pos_embed.weight"):  # [1, 64, 64, 768]
+            x = LazyTorchTensor.to_eager(data_torch).float().permute(0, 3, 1, 2)
+            x = torch.nn.functional.interpolate(x, size=(side, side), mode="bicubic", antialias=True,
+                                                align_corners=False)
+            data_torch = x.permute(0, 2, 3, 1).contiguous()
+        elif name.endswith("embeddings.position_embedding.weight"):  # [1 + 16*16, 1024], CLS first
+            t = LazyTorchTensor.to_eager(data_torch).float()
+            cls, grid = t[:1], t[1:]
+            src = int(round(grid.shape[0] ** 0.5))
+            tgt = side // 4  # after SAM's two stride-2 convs: 32
+            g = grid.reshape(1, src, src, -1).permute(0, 3, 1, 2)
+            g = torch.nn.functional.interpolate(g, size=(tgt, tgt), mode="bicubic", antialias=True,
+                                                align_corners=False)
+            data_torch = torch.cat([cls, g.permute(0, 2, 3, 1).reshape(tgt * tgt, -1)], dim=0)
+        yield from super().modify_tensors(data_torch, name, bid)
 
 
 @ModelBase.register("DeepseekOCR2ForCausalLM")
@@ -227,6 +264,7 @@ class DeepseekModel(TextModel):
     "DeepseekV3ForCausalLM",
     "DeepseekOCRForCausalLM",
     "UnlimitedOCRForCausalLM",
+    "UnlimitedSVGForCausalLM",  # wangqi modified 2026-12-01
     "KimiVLForConditionalGeneration",
     "KimiK25ForConditionalGeneration",
     "YoutuForCausalLM",
@@ -253,7 +291,9 @@ class DeepseekV2Model(TextModel):
         self.origin_hf_arch = hparams.get('architectures', [None])[0]
 
         # special handling for Deepseek OCR
-        if self.origin_hf_arch in ("DeepseekOCRForCausalLM", "DeepseekOCR2ForCausalLM", "UnlimitedOCRForCausalLM"):
+        # UnlimitedSVGForCausalLM is a DeepSeek-OCR fine-tune # wangqi modified 2026-12-01
+        if self.origin_hf_arch in ("DeepseekOCRForCausalLM", "DeepseekOCR2ForCausalLM", "UnlimitedOCRForCausalLM",
+                                   "UnlimitedSVGForCausalLM"):
             self.model_arch = gguf.MODEL_ARCH.DEEPSEEK2OCR
             self.gguf_writer.arch = gguf.MODEL_ARCH_NAMES[self.model_arch]
             self.gguf_writer.add_architecture()

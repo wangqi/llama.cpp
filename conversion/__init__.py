@@ -337,6 +337,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "UMT5Model": "t5",
     "UltravoxModel": "ultravox",
     "UnlimitedOCRForCausalLM": "deepseek",
+    "UnlimitedSVGForCausalLM": "deepseek",  # wangqi modified 2026-12-01
     "VibeVoiceAsrForConditionalGeneration": "vibevoice_asr",
     "VLlama3ForCausalLM": "llama",
     "VllmDecision2Model": "vllm_decision2",
@@ -456,6 +457,7 @@ MMPROJ_MODEL_MAP: dict[str, str] = {
     "Step3p7ForConditionalGeneration": "step3",
     "UltravoxModel": "ultravox",
     "UnlimitedOCRForCausalLM": "deepseek",
+    "UnlimitedSVGForCausalLM": "deepseek",  # wangqi modified 2026-12-01
     "VibeVoiceAsrForConditionalGeneration": "vibevoice_asr",
     "VoxtralForConditionalGeneration": "ultravox",
     "VoxtralRealtimeForConditionalGeneration": "ultravox",
