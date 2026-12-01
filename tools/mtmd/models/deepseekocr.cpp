@@ -219,7 +219,10 @@ ggml_tensor * mtmd_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
             const int64_t n_q        = W * H;
             const size_t  mask_bytes = (size_t) n_q * (size_t) n_q * (size_t) (n_heads * B) * sizeof(float);
             int64_t       n_chunks   = 1;
-            while (mask_bytes / (size_t) n_chunks > DEEPSEEKOCR_ATTN_MASK_BUDGET && n_q % (n_chunks * 2) == 0) {
+            // Only a single-image batch chunks: DeepSeek-OCR batches its tiles (B > 1), and those must keep
+            // the unchunked graph (a 3-tile OCR-2 batch crossed the budget and hit the B == 1 assert).
+            // wangqi modified 2026-12-01
+            while (B == 1 && mask_bytes / (size_t) n_chunks > DEEPSEEKOCR_ATTN_MASK_BUDGET && n_q % (n_chunks * 2) == 0) {
                 n_chunks *= 2;
             }
 
