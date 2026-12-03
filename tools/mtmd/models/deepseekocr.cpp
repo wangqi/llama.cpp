@@ -199,17 +199,28 @@ ggml_tensor * mtmd_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
             ggml_tensor * rh;
             ggml_tensor * qr;
 
-            rw = get_rel_pos(ctx0, layer.rel_pos_w, indices, W, W); // [W, W, C]
-            rh = get_rel_pos(ctx0, layer.rel_pos_h, indices, H, H); // [H, H, C]
             qr = ggml_permute(ctx0, Q, 0, 2, 1, 3);
             qr = ggml_reshape_4d(ctx0, ggml_cont(ctx0, qr), d_heads, W, H, B * n_heads);
 
-            rw = ggml_mul_mat(ctx0, rw,
-                              ggml_cont(ctx0, ggml_permute(ctx0, qr, 0, 2, 1, 3))); // [B*n_heads, W, H, W]
-            rw   = ggml_cont(ctx0, ggml_permute(ctx0, rw, 0, 2, 1, 3)); // [B*n_heads, H, W, W]
-            rw   = ggml_reshape_4d(ctx0, rw, W, 1, W * H, n_heads * B);
-            rh   = ggml_mul_mat(ctx0, rh, qr); // [B*n_heads, H, W, H]
-            rh   = ggml_reshape_4d(ctx0, rh, 1, H, W * H, n_heads * B);
+            // The heads go into the rows of the two relative-position products, so each is batched over one
+            // spatial axis only. Batched over (axis, B*n_heads), a global layer dispatched 1536 (2048 view) or
+            // 768 (1024 view) mul_mm threadgroups in z, which Metal API validation (on in Xcode debug runs)
+            // rejects ("196608 must be <= 65535 for tiitg") and aborts the app. Same products, same values.
+            // wangqi modified 2026-12-02
+            // rw: rows (H, B*n_heads) per W column: [C, H*B*n_heads, W] -> [W_k, H, B*n_heads, W]
+            rw = ggml_cont(ctx0, ggml_permute(ctx0, qr, 0, 3, 1, 2)); // [C, H, B*n_heads, W]
+            rw = ggml_reshape_3d(ctx0, rw, d_heads, H * n_heads * B, W);
+            rw = ggml_mul_mat(ctx0, get_rel_pos(ctx0, layer.rel_pos_w, indices, W, W), rw);
+            rw = ggml_reshape_4d(ctx0, rw, W, H, n_heads * B, W);
+            rw = ggml_cont(ctx0, ggml_permute(ctx0, rw, 0, 2, 3, 1)); // [W_k, W, H, B*n_heads]
+            rw = ggml_reshape_4d(ctx0, rw, W, 1, W * H, n_heads * B);
+            // rh: rows (W, B*n_heads) per H row: [C, W*B*n_heads, H] -> [H_k, W, B*n_heads, H]
+            rh = ggml_cont(ctx0, ggml_permute(ctx0, qr, 0, 1, 3, 2)); // [C, W, B*n_heads, H]
+            rh = ggml_reshape_3d(ctx0, rh, d_heads, W * n_heads * B, H);
+            rh = ggml_mul_mat(ctx0, get_rel_pos(ctx0, layer.rel_pos_h, indices, H, H), rh);
+            rh = ggml_reshape_4d(ctx0, rh, H, W, n_heads * B, H);
+            rh = ggml_cont(ctx0, ggml_permute(ctx0, rh, 0, 1, 3, 2)); // [H_k, W, H, B*n_heads]
+            rh = ggml_reshape_4d(ctx0, rh, 1, H, W * H, n_heads * B);
             const float scale = 1.0f / sqrtf(static_cast<float>(d_heads));
 
             // Unlimited-SVG runs one 2048 global view: H*W = 16384 queries, so the dense relative-position
