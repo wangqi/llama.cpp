@@ -67,6 +67,9 @@ void lab_audio_context_params(const struct llama_model * model, struct llama_con
 #define LAB_SPEC_MODE_MTP   1  // the target's own NextN (MTP) layers draft (draft-mtp on the target's weights)
 #define LAB_SPEC_MODE_DRAFT 2  // a separate draft GGUF: an "*-assistant" architecture (e.g. gemma4-assistant) runs as
                                // draft-mtp sharing the target's KV; any other model runs as draft-simple
+// DFlash2 mode // wangqi modified 2026-12-07
+#define LAB_SPEC_MODE_DFLASH2 3  // a DFlash2 draft GGUF (arch "dflash", selector head) drafts a block from the target's
+                                 // layer inputs (draft-dflash2); n_max is clamped to the draft's block_size - 1
 
 #define LAB_SPEC_ERR_ARGS    (-1) // invalid argument / spec not initialised
 #define LAB_SPEC_ERR_DECODE  (-2) // llama_process on the target failed (the target KV may hold a partial batch)
@@ -81,9 +84,10 @@ struct lab_spec_params {
     int32_t      n_max;      // max draft tokens per step (upstream default 3)
     int32_t      n_min;      // drafts shorter than this are dropped (0)
     float        p_min;      // min draft probability (0.0)
-    // draft_path doc: optional separate MTP head in MTP mode // wangqi modified 2026-12-07
+    // draft_path doc: optional separate MTP head in MTP mode, the DFlash2 draft in DFLASH2 mode // wangqi modified 2026-12-07
     const char * draft_path; // LAB_SPEC_MODE_DRAFT: the draft GGUF; LAB_SPEC_MODE_MTP: optional separate MTP head of
-                             // the target's architecture (NULL/"" = the target's own NextN layers)
+                             // the target's architecture (NULL/"" = the target's own NextN layers);
+                             // LAB_SPEC_MODE_DFLASH2: the DFlash2 draft GGUF (required)
     int32_t      draft_ngl;  // GPU layers of the draft model (-1 = default)
 };
 

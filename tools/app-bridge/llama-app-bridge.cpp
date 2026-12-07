@@ -18,6 +18,8 @@
 #include <cstring>
 #include <exception>
 #include <string>
+// target layer list of a DFlash2 draft // wangqi modified 2026-12-07
+#include <vector>
 
 namespace {
 
@@ -291,6 +293,75 @@ std::string lab_mtp_head_check(const std::string & path, const llama_model * tgt
     return why;
 }
 
+// DFLASH2 mode: the file must be a DFlash2 draft (arch "dflash" with the selector head, no Markov context: the
+// DSpark / LiliCorr heads carry markov_w1, a plain DFlash draft has no selector) that reads layers this target has,
+// at this target's width. Upstream asserts / aborts on a misfit draft (GGML_ASSERT target_layer_ids_n > 0,
+// GGML_ABORT "DFlash: target layer %d input not extracted", common/speculative.cpp:1049,1258), which would end the
+// app, so the header is checked first. The width is checked before the layer range: a draft for another model
+// usually fails both, and the width names the mismatch. Returns "" when the draft fits, else the reason;
+// block_size_out = dflash.block_size (16 when absent, upstream's default), filled when readable.
+// DFlash2 mode: header pre-check // wangqi modified 2026-12-07
+std::string lab_dflash2_check(const std::string & path, const llama_model * tgt, int64_t & block_size_out) {
+    gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (g == nullptr) {
+        return "cannot read the DFlash2 draft file: " + path;
+    }
+    std::string arch;
+    const int64_t aid = gguf_find_key(g, "general.architecture");
+    if (aid >= 0 && gguf_get_kv_type(g, aid) == GGUF_TYPE_STRING) {
+        arch = gguf_get_val_str(g, aid);
+    }
+    const int64_t bs = lab_gguf_int(g, "dflash.block_size");
+    block_size_out = bs > 0 ? bs : 16;
+    std::string why;
+    if (arch != "dflash") {
+        why = "file is not a DFlash draft (architecture " + (arch.empty() ? std::string("(unknown)") : arch) + ")";
+    } else if (gguf_find_tensor(g, "selector_hidden.weight") < 0 || gguf_find_tensor(g, "markov_w1.weight") >= 0) {
+        why = "file is a DFlash draft of another kind, not DFlash2";
+    } else {
+        std::vector<int64_t> layers;
+        const int64_t lid = gguf_find_key(g, "dflash.target_layers");
+        if (lid >= 0 && gguf_get_kv_type(g, lid) == GGUF_TYPE_ARRAY) {
+            const size_t n = gguf_get_arr_n(g, lid);
+            const void * data = gguf_get_arr_data(g, lid);
+            const enum gguf_type t = gguf_get_arr_type(g, lid);
+            for (size_t i = 0; i < n && data != nullptr; ++i) {
+                switch (t) {
+                    case GGUF_TYPE_UINT8:  layers.push_back(((const uint8_t  *) data)[i]); break;
+                    case GGUF_TYPE_INT8:   layers.push_back(((const int8_t   *) data)[i]); break;
+                    case GGUF_TYPE_UINT16: layers.push_back(((const uint16_t *) data)[i]); break;
+                    case GGUF_TYPE_INT16:  layers.push_back(((const int16_t  *) data)[i]); break;
+                    case GGUF_TYPE_UINT32: layers.push_back(((const uint32_t *) data)[i]); break;
+                    case GGUF_TYPE_INT32:  layers.push_back(((const int32_t  *) data)[i]); break;
+                    case GGUF_TYPE_UINT64: layers.push_back((int64_t) ((const uint64_t *) data)[i]); break;
+                    case GGUF_TYPE_INT64:  layers.push_back(((const int64_t  *) data)[i]); break;
+                    default: break;
+                }
+            }
+        }
+        const int64_t n_embd     = lab_gguf_int(g, "dflash.embedding_length");
+        const int64_t n_embd_tgt = llama_model_n_embd(tgt);
+        const int64_t n_layer    = llama_model_n_layer(tgt);
+        if (layers.empty()) {
+            why = "DFlash2 draft has no target layers";
+        } else if (n_embd != n_embd_tgt) {
+            why = "DFlash2 draft is for " + std::to_string(n_embd) + "-wide models, this model is " +
+                  std::to_string(n_embd_tgt);
+        } else {
+            for (const int64_t l : layers) {
+                if (l < 0 || l >= n_layer) {
+                    why = "DFlash2 draft reads layer " + std::to_string(l) + "; the model has " +
+                          std::to_string(n_layer);
+                    break;
+                }
+            }
+        }
+    }
+    gguf_free(g);
+    return why;
+}
+
 // The common_speculative type for a mode and draft file.
 // MTP: draft-mtp on the target's own NextN layers, or, when draft_path is set, on that separate MTP head (validated by
 // lab_mtp_head_check; an invalid file gives NONE, so the turn runs without speculation). DRAFT: an "*-assistant"
@@ -298,9 +369,25 @@ std::string lab_mtp_head_check(const std::string & path, const llama_model * tgt
 // shares the target's KV and only runs as draft-mtp (P0b ran it as `-md <assistant> --spec-type draft-mtp`); any
 // other file is a standalone model and runs as draft-simple, even when it carries NextN layers of its own (the
 // Qwen3.5-0.8B draft does: upstream's GGUF auto-detection, common_speculative_types_from_gguf, would wrongly pick
-// draft-mtp for it). DFlash-family drafts ("dflash") are not offered.
-// tgt argument + MTP head branch // wangqi modified 2026-12-07
-common_speculative_type lab_spec_type(const lab_spec_params & p, const llama_model * tgt, std::string & why) {
+// draft-mtp for it). DFlash-family drafts ("dflash") run only in DFLASH2 mode, and only the DFlash2 variant
+// (lab_dflash2_check). block_size_out (DFLASH2) receives the draft's trained block size.
+// tgt argument + MTP head branch; DFLASH2 branch // wangqi modified 2026-12-07
+common_speculative_type lab_spec_type(const lab_spec_params & p, const llama_model * tgt, std::string & why,
+                                      int64_t * block_size_out = nullptr) {
+    // DFlash2 mode // wangqi modified 2026-12-07
+    if (p.mode == LAB_SPEC_MODE_DFLASH2) {
+        const std::string draft = lab_str(p.draft_path);
+        if (draft.empty()) {
+            why = "DFlash2 mode needs a draft path";
+            return COMMON_SPECULATIVE_TYPE_NONE;
+        }
+        int64_t block_size = 16;
+        why = lab_dflash2_check(draft, tgt, block_size);
+        if (block_size_out != nullptr) {
+            *block_size_out = block_size;
+        }
+        return why.empty() ? COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 : COMMON_SPECULATIVE_TYPE_NONE;
+    }
     if (p.mode == LAB_SPEC_MODE_MTP) {
         const std::string head = lab_str(p.draft_path);
         if (head.empty()) {
@@ -325,8 +412,9 @@ common_speculative_type lab_spec_type(const lab_spec_params & p, const llama_mod
         why = "cannot read the draft model's architecture: " + path;
         return COMMON_SPECULATIVE_TYPE_NONE;
     }
+    // DFlash drafts run in DFLASH2 mode // wangqi modified 2026-12-07
     if (arch == "dflash") {
-        why = "DFlash-family draft models are not supported";
+        why = "use the DFlash2 method for a DFlash draft";
         return COMMON_SPECULATIVE_TYPE_NONE;
     }
     if (lab_ends_with(arch, "-assistant")) {
@@ -341,8 +429,31 @@ bool lab_spec_has_mtp_head(const lab_spec_params & p) {
     return p.mode == LAB_SPEC_MODE_MTP && !lab_str(p.draft_path).empty();
 }
 
+// 0 = the default: 3 (upstream) for MTP / DRAFT, 4 for DFLASH2 (the app's DFlash2 default)
+// DFlash2 default // wangqi modified 2026-12-07
 int32_t lab_spec_n_max(const lab_spec_params & p) {
-    return p.n_max > 0 ? p.n_max : 3;
+    if (p.n_max > 0) {
+        return p.n_max;
+    }
+    return p.mode == LAB_SPEC_MODE_DFLASH2 ? 4 : 3;
+}
+
+// lab_spec_n_max, clamped in DFLASH2 mode to the draft's block_size - 1 (the block is [id_last, mask x
+// (block_size - 1)], common/speculative.cpp:1016,1646), so the target context and the verify batch are sized for
+// the draft length the impl will run
+// DFlash2 n_max clamp // wangqi modified 2026-12-07
+int32_t lab_spec_effective_n_max(const lab_spec_params & p, int64_t block_size) {
+    const int32_t n_max = lab_spec_n_max(p);
+    if (p.mode != LAB_SPEC_MODE_DFLASH2) {
+        return n_max;
+    }
+    const int32_t cap = (int32_t) std::max<int64_t>(1, block_size - 1);
+    if (n_max > cap) {
+        fprintf(stderr, "lab_spec: DFlash2 n_max %d clamped to %d (block_size %lld)\n", (int) n_max, (int) cap,
+                (long long) block_size);
+        return cap;
+    }
+    return n_max;
 }
 
 } // namespace
@@ -409,12 +520,14 @@ extern "C" void lab_spec_context_params(const struct lab_spec_params * p, const 
     if (p->mode == LAB_SPEC_MODE_OFF) {
         return;
     }
-    const int32_t n_max = lab_spec_n_max(*p);
-    // common_context_params_to_llama: n_rs_seq = need_n_rs_seq() (n_max for the MTP family, 0 for draft-simple)
+    // common_context_params_to_llama: n_rs_seq = need_n_rs_seq() (n_max for the MTP and DFlash families, 0 for
+    // draft-simple)
     std::string why;
-    // tgt argument // wangqi modified 2026-12-07
-    const common_speculative_type type = lab_spec_type(*p, tgt, why);
-    if (type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+    // tgt argument; DFlash2 block size, clamped n_max and n_rs_seq // wangqi modified 2026-12-07
+    int64_t block_size = 16;
+    const common_speculative_type type = lab_spec_type(*p, tgt, why, &block_size);
+    const int32_t n_max = lab_spec_effective_n_max(*p, block_size);
+    if (type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
         io->n_rs_seq = (uint32_t) n_max;
     }
     // speculative-simple.cpp:33-36
@@ -430,8 +543,10 @@ extern "C" struct lab_spec * lab_spec_init(struct llama_model * tgt, struct llam
         return nullptr;
     }
     std::string why;
-    // tgt argument; the NextN check applies only without a separate head // wangqi modified 2026-12-07
-    const common_speculative_type type = lab_spec_type(*p, tgt, why);
+    // tgt argument; the NextN check applies only without a separate head; DFlash2 block size // wangqi modified 2026-12-07
+    int64_t block_size = 16;
+    const common_speculative_type type = lab_spec_type(*p, tgt, why, &block_size);
+    const bool dflash2 = type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
     if (type == COMMON_SPECULATIVE_TYPE_NONE) {
         lab_err(err, err_size, why);
         return nullptr;
@@ -458,13 +573,14 @@ extern "C" struct lab_spec * lab_spec_init(struct llama_model * tgt, struct llam
         cp.cpuparams_batch.n_threads = llama_n_threads_batch(ctx_tgt);
         cp.fit_params = false;
         cp.speculative.types       = { type };
-        cp.speculative.draft.n_max = lab_spec_n_max(*p);
+        // DFlash2 n_max clamp // wangqi modified 2026-12-07
+        cp.speculative.draft.n_max = lab_spec_effective_n_max(*p, block_size);
         cp.speculative.draft.n_min = std::max(0, p->n_min);
         cp.speculative.draft.p_min = p->p_min;
         // a separate MTP head loads like a draft model (common_speculative_init_result: has_dft() + draft-mtp ->
         // ctx_type MTP, load_mtp from the type), the server's `-md <head> --spec-type draft-mtp` path
-        // MTP head loads as the draft model // wangqi modified 2026-12-07
-        if (p->mode == LAB_SPEC_MODE_DRAFT || mtp_head) {
+        // MTP head and DFlash2 draft load as the draft model // wangqi modified 2026-12-07
+        if (p->mode == LAB_SPEC_MODE_DRAFT || mtp_head || dflash2) {
             cp.speculative.draft.mparams.path = lab_str(p->draft_path);
             cp.speculative.draft.n_gpu_layers = p->draft_ngl;
         }
@@ -474,12 +590,33 @@ extern "C" struct lab_spec * lab_spec_init(struct llama_model * tgt, struct llam
         s->spec_init = common_speculative_init_from_params(params_dft, tgt, ctx_tgt);
         s->ctx_dft   = s->spec_init->context();
         if (s->ctx_dft == nullptr) {
-            // MTP head message // wangqi modified 2026-12-07
+            // MTP head and DFlash2 messages // wangqi modified 2026-12-07
             lab_err(err, err_size, p->mode == LAB_SPEC_MODE_DRAFT
                     ? "failed to load the draft model or create its context: " + lab_str(p->draft_path)
+                    : dflash2  ? "failed to load the DFlash2 draft or create its context: " + lab_str(p->draft_path)
                     : mtp_head ? "failed to load the MTP head or create its context: " + lab_str(p->draft_path)
                                : "failed to create the MTP context");
             return nullptr;
+        }
+        // the loaded draft must be the DFlash2 variant with the target's vocabulary and a mask token, checked here
+        // because the impl constructor asserts on them (common_speculative_init would end the app)
+        // DFlash2 loaded-draft checks // wangqi modified 2026-12-07
+        if (dflash2) {
+            const llama_model * dft = s->spec_init->model();
+            if (dft == nullptr || llama_model_dflash_variant(dft) != LLAMA_DFLASH_VARIANT_DFLASH2) {
+                lab_err(err, err_size, "file is a DFlash draft of another kind, not DFlash2");
+                return nullptr;
+            }
+            const llama_vocab * vocab_dft = llama_model_get_vocab(dft);
+            if (llama_vocab_n_tokens(vocab_dft) != llama_vocab_n_tokens(llama_model_get_vocab(tgt)) ||
+                !common_speculative_are_compatible(tgt, dft)) {
+                lab_err(err, err_size, "the DFlash2 draft's vocabulary does not match the model's");
+                return nullptr;
+            }
+            if (llama_vocab_mask(vocab_dft) < 0) {
+                lab_err(err, err_size, "DFlash2 draft has no mask token");
+                return nullptr;
+            }
         }
         if (p->mode == LAB_SPEC_MODE_DRAFT && type == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE &&
             !common_speculative_are_compatible(tgt, s->spec_init->model())) {
@@ -522,6 +659,15 @@ extern "C" struct lab_spec * lab_spec_init(struct llama_model * tgt, struct llam
         const std::string head_file = slash == std::string::npos ? head_path : head_path.substr(slash + 1);
         const int32_t head_nextn = s->spec_init->model() != nullptr ? llama_model_n_layer_nextn(s->spec_init->model()) : 0;
         fprintf(stderr, "lab_spec: MTP head %s (arch %s, nextn %d)\n", head_file.c_str(), arch_buf, (int) head_nextn);
+    }
+    // success log for a DFlash2 draft // wangqi modified 2026-12-07
+    if (dflash2) {
+        const std::string draft_path = lab_str(p->draft_path);
+        const size_t slash = draft_path.find_last_of('/');
+        const std::string draft_file = slash == std::string::npos ? draft_path : draft_path.substr(slash + 1);
+        fprintf(stderr, "lab_spec: DFlash2 draft %s (block_size %lld, n_max %d, target layers %u)\n", draft_file.c_str(),
+                (long long) block_size, (int) s->stats.n_max,
+                (unsigned) llama_model_target_layer_ids_n(s->spec_init->model()));
     }
     return s.release();
 }
