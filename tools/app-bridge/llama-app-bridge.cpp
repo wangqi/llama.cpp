@@ -313,7 +313,8 @@ std::string lab_dflash2_check(const std::string & path, const llama_model * tgt,
         arch = gguf_get_val_str(g, aid);
     }
     const int64_t bs = lab_gguf_int(g, "dflash.block_size");
-    block_size_out = bs > 0 ? bs : 16;
+    // clamp the header's block size to a sane range before any int32 cast // wangqi modified 2026-12-07
+    block_size_out = bs > 0 ? std::min<int64_t>(bs, 4096) : 16;
     std::string why;
     if (arch != "dflash") {
         why = "file is not a DFlash draft (architecture " + (arch.empty() ? std::string("(unknown)") : arch) + ")";
@@ -322,10 +323,16 @@ std::string lab_dflash2_check(const std::string & path, const llama_model * tgt,
     } else {
         std::vector<int64_t> layers;
         const int64_t lid = gguf_find_key(g, "dflash.target_layers");
+        // gguf_get_arr_data asserts on a string array: read the element type first // wangqi modified 2026-12-07
+        bool layers_not_integer = false;
         if (lid >= 0 && gguf_get_kv_type(g, lid) == GGUF_TYPE_ARRAY) {
-            const size_t n = gguf_get_arr_n(g, lid);
-            const void * data = gguf_get_arr_data(g, lid);
             const enum gguf_type t = gguf_get_arr_type(g, lid);
+            const bool integer = t == GGUF_TYPE_UINT8 || t == GGUF_TYPE_INT8 || t == GGUF_TYPE_UINT16 ||
+                                 t == GGUF_TYPE_INT16 || t == GGUF_TYPE_UINT32 || t == GGUF_TYPE_INT32 ||
+                                 t == GGUF_TYPE_UINT64 || t == GGUF_TYPE_INT64;
+            layers_not_integer = !integer;
+            const size_t n = integer ? gguf_get_arr_n(g, lid) : 0;
+            const void * data = integer ? gguf_get_arr_data(g, lid) : nullptr;
             for (size_t i = 0; i < n && data != nullptr; ++i) {
                 switch (t) {
                     case GGUF_TYPE_UINT8:  layers.push_back(((const uint8_t  *) data)[i]); break;
@@ -343,7 +350,10 @@ std::string lab_dflash2_check(const std::string & path, const llama_model * tgt,
         const int64_t n_embd     = lab_gguf_int(g, "dflash.embedding_length");
         const int64_t n_embd_tgt = llama_model_n_embd(tgt);
         const int64_t n_layer    = llama_model_n_layer(tgt);
-        if (layers.empty()) {
+        // a non-integer layer list gets its own reason // wangqi modified 2026-12-07
+        if (layers_not_integer) {
+            why = "DFlash2 draft's target layer list is not a list of integers";
+        } else if (layers.empty()) {
             why = "DFlash2 draft has no target layers";
         } else if (n_embd != n_embd_tgt) {
             why = "DFlash2 draft is for " + std::to_string(n_embd) + "-wide models, this model is " +
