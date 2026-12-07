@@ -81,7 +81,9 @@ struct lab_spec_params {
     int32_t      n_max;      // max draft tokens per step (upstream default 3)
     int32_t      n_min;      // drafts shorter than this are dropped (0)
     float        p_min;      // min draft probability (0.0)
-    const char * draft_path; // LAB_SPEC_MODE_DRAFT: the draft GGUF
+    // draft_path doc: optional separate MTP head in MTP mode // wangqi modified 2026-12-07
+    const char * draft_path; // LAB_SPEC_MODE_DRAFT: the draft GGUF; LAB_SPEC_MODE_MTP: optional separate MTP head of
+                             // the target's architecture (NULL/"" = the target's own NextN layers)
     int32_t      draft_ngl;  // GPU layers of the draft model (-1 = default)
 };
 

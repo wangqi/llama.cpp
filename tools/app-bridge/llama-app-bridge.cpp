@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <cstdio>
+// strtoll for the MTP head trunk check // wangqi modified 2026-12-07
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <string>
@@ -209,15 +211,105 @@ bool lab_ends_with(const std::string & s, const std::string & suffix) {
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+// an unsigned/signed integer key of a GGUF header; -1 when missing or not an integer
+// separate MTP head support (arch / nextn / embedding / trunk checks) // wangqi modified 2026-12-07
+int64_t lab_gguf_int(const gguf_context * g, const std::string & key) {
+    const int64_t id = gguf_find_key(g, key.c_str());
+    if (id < 0) {
+        return -1;
+    }
+    switch (gguf_get_kv_type(g, id)) {
+        case GGUF_TYPE_UINT8:  return gguf_get_val_u8(g, id);
+        case GGUF_TYPE_INT8:   return gguf_get_val_i8(g, id);
+        case GGUF_TYPE_UINT16: return gguf_get_val_u16(g, id);
+        case GGUF_TYPE_INT16:  return gguf_get_val_i16(g, id);
+        case GGUF_TYPE_UINT32: return gguf_get_val_u32(g, id);
+        case GGUF_TYPE_INT32:  return gguf_get_val_i32(g, id);
+        case GGUF_TYPE_UINT64: return (int64_t) gguf_get_val_u64(g, id);
+        case GGUF_TYPE_INT64:  return gguf_get_val_i64(g, id);
+        default:               return -1;
+    }
+}
+
+// MTP mode with a draft_path: the file must be a separate MTP head of the target (upstream loads one as
+// `-md <head> --spec-type draft-mtp`). Accepted only when its architecture equals the target's, it declares
+// nextn_predict_layers > 0, its embedding length equals the target's n_embd, and it carries no trunk block (every
+// blk.N tensor has N >= block_count - nextn). The last two refuse a same-arch full model that has NextN layers of its
+// own (Qwen3.5-0.8B for a Qwen3.5-4B target), which a persisted Draft -> MTP switch can leave in draft_path.
+// Returns "" when the file is a head; otherwise the reason. arch_out / nextn_out are filled when readable.
+// separate MTP head support (arch / nextn / embedding / trunk checks) // wangqi modified 2026-12-07
+std::string lab_mtp_head_check(const std::string & path, const llama_model * tgt, std::string & arch_out,
+                               int64_t & nextn_out) {
+    gguf_init_params gp = { /* .no_alloc = */ true, /* .ctx = */ nullptr };
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (g == nullptr) {
+        return "cannot read the MTP head file: " + path;
+    }
+    std::string arch;
+    const int64_t aid = gguf_find_key(g, "general.architecture");
+    if (aid >= 0 && gguf_get_kv_type(g, aid) == GGUF_TYPE_STRING) {
+        arch = gguf_get_val_str(g, aid);
+    }
+    char tgt_arch_buf[128] = { 0 };
+    const int32_t tn = llama_model_meta_val_str(tgt, "general.architecture", tgt_arch_buf, sizeof(tgt_arch_buf));
+    const std::string tgt_arch = tn > 0 ? std::string(tgt_arch_buf) : std::string();
+    arch_out = arch;
+    std::string why;
+    if (arch.empty() || arch != tgt_arch) {
+        why = "MTP head architecture " + (arch.empty() ? std::string("(unknown)") : arch) +
+              " does not match the model's " + (tgt_arch.empty() ? std::string("(unknown)") : tgt_arch);
+    } else {
+        const int64_t nextn = lab_gguf_int(g, arch + ".nextn_predict_layers");
+        nextn_out = nextn;
+        const int64_t n_embd = lab_gguf_int(g, arch + ".embedding_length");
+        const int64_t n_block = lab_gguf_int(g, arch + ".block_count");
+        if (nextn <= 0) {
+            why = "file is not an MTP head (no nextn_predict_layers)";
+        } else if (n_embd <= 0) {
+            why = "file is not an MTP head (no embedding_length)";
+        } else if (n_embd != (int64_t) llama_model_n_embd(tgt)) {
+            why = "file is a full model, not an MTP head (embedding length " + std::to_string(n_embd) +
+                  " differs from the model's " + std::to_string(llama_model_n_embd(tgt)) + ")";
+        } else if (n_block <= 0) {
+            why = "file is not an MTP head (no block_count)";
+        } else {
+            const int64_t first_head_block = n_block - nextn;
+            const int64_t n_tensors = gguf_get_n_tensors(g);
+            for (int64_t i = 0; i < n_tensors && why.empty(); ++i) {
+                const char * name = gguf_get_tensor_name(g, i);
+                if (name == nullptr || std::strncmp(name, "blk.", 4) != 0) {
+                    continue;
+                }
+                const long long blk = std::strtoll(name + 4, nullptr, 10);
+                if (blk < first_head_block) {
+                    why = "file is a full model, not an MTP head";
+                }
+            }
+        }
+    }
+    gguf_free(g);
+    return why;
+}
+
 // The common_speculative type for a mode and draft file.
-// MTP: draft-mtp on the target's weights. DRAFT: an "*-assistant" architecture (gemma4-assistant) is an MTP head that
+// MTP: draft-mtp on the target's own NextN layers, or, when draft_path is set, on that separate MTP head (validated by
+// lab_mtp_head_check; an invalid file gives NONE, so the turn runs without speculation). DRAFT: an "*-assistant"
+// architecture (gemma4-assistant) is an MTP head that
 // shares the target's KV and only runs as draft-mtp (P0b ran it as `-md <assistant> --spec-type draft-mtp`); any
 // other file is a standalone model and runs as draft-simple, even when it carries NextN layers of its own (the
 // Qwen3.5-0.8B draft does: upstream's GGUF auto-detection, common_speculative_types_from_gguf, would wrongly pick
 // draft-mtp for it). DFlash-family drafts ("dflash") are not offered.
-common_speculative_type lab_spec_type(const lab_spec_params & p, std::string & why) {
+// tgt argument + MTP head branch // wangqi modified 2026-12-07
+common_speculative_type lab_spec_type(const lab_spec_params & p, const llama_model * tgt, std::string & why) {
     if (p.mode == LAB_SPEC_MODE_MTP) {
-        return COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+        const std::string head = lab_str(p.draft_path);
+        if (head.empty()) {
+            return COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+        }
+        std::string arch;
+        int64_t nextn = 0;
+        why = lab_mtp_head_check(head, tgt, arch, nextn);
+        return why.empty() ? COMMON_SPECULATIVE_TYPE_DRAFT_MTP : COMMON_SPECULATIVE_TYPE_NONE;
     }
     if (p.mode != LAB_SPEC_MODE_DRAFT) {
         why = "speculative mode off";
@@ -241,6 +333,12 @@ common_speculative_type lab_spec_type(const lab_spec_params & p, std::string & w
         return COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
     }
     return COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
+}
+
+// MTP mode carries a separate head file
+// separate MTP head support // wangqi modified 2026-12-07
+bool lab_spec_has_mtp_head(const lab_spec_params & p) {
+    return p.mode == LAB_SPEC_MODE_MTP && !lab_str(p.draft_path).empty();
 }
 
 int32_t lab_spec_n_max(const lab_spec_params & p) {
@@ -294,8 +392,10 @@ extern "C" void lab_spec_model_params(const struct lab_spec_params * p, struct l
         fprintf(stderr, "%s: params are required\n", __func__);
         return;
     }
-    // common_model_params_to_llama: load_mtp when draft-mtp runs on the target's own NextN layers
-    if (p->mode == LAB_SPEC_MODE_MTP) {
+    // common_model_params_to_llama: load_mtp when draft-mtp runs on the target's own NextN layers; a separate head
+    // supplies the layers itself, so the target's NextN layers are not loaded (memory)
+    // no load_mtp with a separate MTP head // wangqi modified 2026-12-07
+    if (p->mode == LAB_SPEC_MODE_MTP && !lab_spec_has_mtp_head(*p)) {
         io->load_mtp = true;
     }
 }
@@ -312,7 +412,8 @@ extern "C" void lab_spec_context_params(const struct lab_spec_params * p, const 
     const int32_t n_max = lab_spec_n_max(*p);
     // common_context_params_to_llama: n_rs_seq = need_n_rs_seq() (n_max for the MTP family, 0 for draft-simple)
     std::string why;
-    const common_speculative_type type = lab_spec_type(*p, why);
+    // tgt argument // wangqi modified 2026-12-07
+    const common_speculative_type type = lab_spec_type(*p, tgt, why);
     if (type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
         io->n_rs_seq = (uint32_t) n_max;
     }
@@ -329,12 +430,17 @@ extern "C" struct lab_spec * lab_spec_init(struct llama_model * tgt, struct llam
         return nullptr;
     }
     std::string why;
-    const common_speculative_type type = lab_spec_type(*p, why);
+    // tgt argument; the NextN check applies only without a separate head // wangqi modified 2026-12-07
+    const common_speculative_type type = lab_spec_type(*p, tgt, why);
     if (type == COMMON_SPECULATIVE_TYPE_NONE) {
         lab_err(err, err_size, why);
         return nullptr;
     }
-    if (p->mode == LAB_SPEC_MODE_MTP && llama_model_n_layer_nextn(tgt) <= 0) {
+    const bool mtp_head = lab_spec_has_mtp_head(*p);
+    if (mtp_head && llama_model_n_layer_nextn(tgt) > 0) {
+        fprintf(stderr, "lab_spec: the model has NextN layers of its own; drafting with the attached MTP head\n");
+    }
+    if (p->mode == LAB_SPEC_MODE_MTP && !mtp_head && llama_model_n_layer_nextn(tgt) <= 0) {
         lab_err(err, err_size, "the model has no NextN (MTP) layers, or they were not loaded (load_mtp)");
         return nullptr;
     }
@@ -355,7 +461,10 @@ extern "C" struct lab_spec * lab_spec_init(struct llama_model * tgt, struct llam
         cp.speculative.draft.n_max = lab_spec_n_max(*p);
         cp.speculative.draft.n_min = std::max(0, p->n_min);
         cp.speculative.draft.p_min = p->p_min;
-        if (p->mode == LAB_SPEC_MODE_DRAFT) {
+        // a separate MTP head loads like a draft model (common_speculative_init_result: has_dft() + draft-mtp ->
+        // ctx_type MTP, load_mtp from the type), the server's `-md <head> --spec-type draft-mtp` path
+        // MTP head loads as the draft model // wangqi modified 2026-12-07
+        if (p->mode == LAB_SPEC_MODE_DRAFT || mtp_head) {
             cp.speculative.draft.mparams.path = lab_str(p->draft_path);
             cp.speculative.draft.n_gpu_layers = p->draft_ngl;
         }
@@ -365,9 +474,11 @@ extern "C" struct lab_spec * lab_spec_init(struct llama_model * tgt, struct llam
         s->spec_init = common_speculative_init_from_params(params_dft, tgt, ctx_tgt);
         s->ctx_dft   = s->spec_init->context();
         if (s->ctx_dft == nullptr) {
+            // MTP head message // wangqi modified 2026-12-07
             lab_err(err, err_size, p->mode == LAB_SPEC_MODE_DRAFT
                     ? "failed to load the draft model or create its context: " + lab_str(p->draft_path)
-                    : "failed to create the MTP context");
+                    : mtp_head ? "failed to load the MTP head or create its context: " + lab_str(p->draft_path)
+                               : "failed to create the MTP context");
             return nullptr;
         }
         if (p->mode == LAB_SPEC_MODE_DRAFT && type == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE &&
@@ -402,6 +513,16 @@ extern "C" struct lab_spec * lab_spec_init(struct llama_model * tgt, struct llam
     s->stats.use_ckpt_tgt = s->use_ckpt_tgt ? 1 : 0;
     s->stats.use_ckpt_dft = s->use_ckpt_dft ? 1 : 0;
     s->stats.n_max        = common_speculative_n_max(s->spec);
+    // success log for a separate MTP head // wangqi modified 2026-12-07
+    if (mtp_head) {
+        char arch_buf[128] = { 0 };
+        llama_model_meta_val_str(tgt, "general.architecture", arch_buf, sizeof(arch_buf));
+        const std::string head_path = lab_str(p->draft_path);
+        const size_t slash = head_path.find_last_of('/');
+        const std::string head_file = slash == std::string::npos ? head_path : head_path.substr(slash + 1);
+        const int32_t head_nextn = s->spec_init->model() != nullptr ? llama_model_n_layer_nextn(s->spec_init->model()) : 0;
+        fprintf(stderr, "lab_spec: MTP head %s (arch %s, nextn %d)\n", head_file.c_str(), arch_buf, (int) head_nextn);
+    }
     return s.release();
 }
 
