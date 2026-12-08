@@ -353,3 +353,35 @@ Carried after the b11854 upgrade's triage, with plain `git cherry-pick` (no `-x`
 
 Proof: host `cmake --build … --target ggml-cpu test-gguf` (no redefinition) and `ctest -R '^test-gguf$'`
 pass, then the xcframework, the Bonsai PQ2_0 rows and the full `--gguf-only` sweep.
+
+## 10. Picks added 2026-12-08 (on b13057)
+
+Reviewed PrismML `prism` from `9470eb93d` to `d22d40328` (65 non-merge commits outside upstream). The next
+triage starts from `d22d40328`. Carried 14 with plain `git cherry-pick`, subjects
+`[PrismML] Carry PrismML <sha>: <their subject>`:
+
+| PrismML | What | How |
+|---|---|---|
+| `afd94dc76`, `1bea4d8d3` | Metal PQ2_0 / PTQ1_0 decode mat-vec through fp16 subnormals (`_sn` kernels; `GGML_METAL_PQ2_SN=0` / `GGML_METAL_PTQ1_SN=0` select the stock kernels) | ported |
+| `ad472a42c`, `f8991e696` | Metal: fold the decode conv window into SSM_CONV, and not when a node in between writes its sources (`GGML_METAL_CONV_FOLD=0` disables) | ported / as-is |
+| `e4ec485b6` | Metal concurrency check uses half-open memory ranges | as-is |
+| `5a866279c` | Metal IM2COL coalescing (a port of upstream #34045: take upstream's file when that merge conflicts) | ported |
+| `8ad17b13c` | Metal fused MoE reduce rounds each product as the unfused MUL + ADD chain does | as-is |
+| `3317275af` | SYCL FWHT kernel with src1 broadcast over ne[3] | ported |
+| `26890e57e`, `e1091cfd1`, `f34c2cfea` | CUDA tiered KV cache (`--kv-vram-cells`); adds `n_kv_vram_cells` as the LAST field of `llama_context_params` (ABI; our callers start from `llama_context_default_params()`) | ported; git silently put `n_kv_vram_cells` into upstream's `bool is_indexer` slot in `llama-memory-hybrid.cpp` / `llama-model.cpp` with no marker: corrected by hand; allocation fallback and `memory_breakdown()` re-expressed on upstream's `llama_memory_bufs` |
+| `f8815bd9d`, `739b85ee5`, `c00395a84` | Hexagon / OpenVINO integer widening | ported / as-is |
+
+Skipped 51: 26 patch-equivalent to upstream; 7 PrismML backports of upstream PRs already merged from upstream
+(#30953, #31921, #32228, #31688, #33175, #32300, #33217); openvino sync `7c93ee103`, sycl XMX `71ae906ca`, docs
+`9ebdbb3cc`, CI `bc6335afa` / `c92f8b245` (upstream newer or not ours); and 14 that target code this fork does not
+carry: Vulkan `PQ2_0M` (`0515bbe6e`, `78e3b3057`, `8e2189216`), Metal ADD + RMS_NORM + FWHT (`3ec9743a4`,
+`2e7d73614`: need PrismML's sign-fused FWHT, which we gave up for upstream's), SSM_CONV rows default (`fb8481d33`:
+needs `b72cdfcbd`), CUDA `cde85d1b9` / `86f161ea6` (files absent), Hexagon `dafeb7286` (14 hunks against rewritten
+code), qwen35 MTP chain `96dd29738` / `c9f31bb2f` (`build_chain` absent), fusion baselines `0ce5335ef` / `10f53f854`
+and test bound `4f4951d27`.
+
+Proof: `test-backend-ops -b MTL0` MUL_MAT pq2_0|ptq1_0 112/112 with the `_sn` kernels and 112/112 stock,
+MUL_MAT_ID 150/150, GET_ROWS 16/16, CPY 6/6, MUL_MAT_HADAMARD 40/40, SSM_CONV_STATE 2/2, SSM_CONV 75/75, IM2COL
+118/118, FLASH_ATTN_EXT 5651/5651, ADD 107/107; the GGUF generate and tool-call sweeps (iOS and macOS catalogues)
+identical to the b13057 run; llamaaudio 9/9; Qwen4 MTP head acceptance 0.95 and output identical with speculation
+off; Bonsai decode speed unchanged within noise on an M-series Mac (48-token bench).
