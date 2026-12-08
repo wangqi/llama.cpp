@@ -209,6 +209,17 @@ merge adds the 10 `pq2_0` / `ptq1_0` instantiations there. Check after every mer
 Not carried (triage 2026-11-27): PrismML's new `PQ1_0` (group 64) and the `PQ2_0M` type its Metal commits
 reference. A GGUF in either type will not load in this fork; carry them when a model ships in one.
 
+### The b13057 merge (2026-12-08): copy types moved into a helper
+
+Upstream replaced the inline CPY/DUP/CONT `src -> dst` type switch in `ggml_metal_device_supports_op` with
+`ggml_metal_supports_cpy_type(src, dst)`, which the new `GGML_OP_SET` case also calls. Our PrismML entries now
+live inside that helper (two `wangqi modified 2026-12-08` markers): F32 -> PQ2_0 allowed; F32 -> PTQ1_0 **not**
+allowed (there is no Metal `quantize_ptq1_0`, so it falls back to the CPU); PQ2_0 / PTQ1_0 -> F32 / F16 allowed.
+MUL_MAT / MUL_MAT_ID / GET_ROWS auto-merged to upstream's form with no PrismML delta. Gate: Ternary Bonsai
+1.7B PQ2_0 answered coherently in the merged `llama-completion`, and the full GGUF sweeps were identical to the
+pre-merge baseline. PrismML's prism branch had 52 new non-merge commits; none were picked (the Metal decode
+mat-vec commits afd94dc76, 1bea4d8d3 and e4ec485b6 are a separate task).
+
 ### Vulkan is declined on purpose
 
 `ggml-vulkan.cpp` and the Vulkan shaders conflicted heavily. We build no Vulkan backend for any
