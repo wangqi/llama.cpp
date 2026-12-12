@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+// std::prev / std::next in llama_mlock::impl::add_range // wangqi modified 2026-12-12
+#include <iterator>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -957,8 +959,9 @@ struct llama_mlock::impl {
         }
 #endif
 
+        // count the bytes locked by lock_range too // wangqi modified 2026-12-12
         LLAMA_LOG_WARN("warning: failed to mlock %zu-byte buffer (after previously locking %zu bytes): %s\n%s",
-                size, this->size, errmsg, suggest ? MLOCK_SUGGESTION : "");
+                size, this->size + this->range_bytes, errmsg, suggest ? MLOCK_SUGGESTION : "");
         return false;
     }
 
@@ -980,8 +983,9 @@ struct llama_mlock::impl {
                 return true;
             }
             if (tries == 2) {
+                // count the bytes locked by lock_range too // wangqi modified 2026-12-12
                 LLAMA_LOG_WARN("warning: failed to VirtualLock %zu-byte buffer (after previously locking %zu bytes): %s\n",
-                    len, size, llama_format_win_err(GetLastError()).c_str());
+                    len, size + range_bytes, llama_format_win_err(GetLastError()).c_str());
                 return false;
             }
 
@@ -1023,6 +1027,14 @@ struct llama_mlock::impl {
 
     impl() : addr(NULL), size(0), failed_already(false) {}
 
+    // unlock the lock_range ranges; the grow_to prefix is left as before: mlock_bufs outlive the CPU buffers they
+    // lock (llama_model::impl destroys ctxs_bufs first), so unlocking it here would munlock freed memory // wangqi modified 2026-12-12
+    ~impl() {
+        for (const auto & r : ranges) {
+            raw_unlock((uint8_t *) addr + r.first, r.second - r.first);
+        }
+    }
+
     void init(void * ptr) {
         GGML_ASSERT(addr == NULL && size == 0);
         addr = ptr;
@@ -1044,10 +1056,69 @@ struct llama_mlock::impl {
         }
     }
 
+    // lock the page-rounded [offset, offset + len), only the parts not already locked; on a failure stop locking
+    // for good, like grow_to // wangqi modified 2026-12-12
+    void lock_range(size_t offset, size_t len) {
+        GGML_ASSERT(addr);
+        if (failed_already || len == 0) {
+            return;
+        }
+        const size_t granularity = lock_granularity();
+        const size_t lo = offset & ~(granularity - 1);
+        const size_t hi = (offset + len + granularity - 1) & ~(granularity - 1);
+
+        // the uncovered parts of [lo, hi): [0, size) is the grow_to prefix, ranges is sorted and disjoint
+        std::vector<std::pair<size_t, size_t>> gaps;
+        size_t cur = std::max(lo, size);
+        for (const auto & r : ranges) {
+            if (cur >= hi || r.first >= hi) {
+                break;
+            }
+            if (r.second <= cur) {
+                continue;
+            }
+            if (r.first > cur) {
+                gaps.emplace_back(cur, r.first);
+            }
+            cur = std::max(cur, r.second);
+        }
+        if (cur < hi) {
+            gaps.emplace_back(cur, hi);
+        }
+
+        for (const auto & g : gaps) {
+            if (!raw_lock((uint8_t *) addr + g.first, g.second - g.first)) {
+                failed_already = true;
+                return;
+            }
+            add_range(g.first, g.second);
+        }
+    }
+
+    // insert [lo, hi) and merge it with the ranges it overlaps or touches
+    void add_range(size_t lo, size_t hi) {
+        range_bytes += hi - lo;
+        auto it = std::lower_bound(ranges.begin(), ranges.end(), std::make_pair(lo, hi));
+        it = ranges.insert(it, std::make_pair(lo, hi));
+        if (it != ranges.begin() && std::prev(it)->second >= it->first) {
+            it = std::prev(it);
+            it->second = std::max(it->second, std::next(it)->second);
+            ranges.erase(std::next(it));
+        }
+        while (std::next(it) != ranges.end() && it->second >= std::next(it)->first) {
+            it->second = std::max(it->second, std::next(it)->second);
+            ranges.erase(std::next(it));
+        }
+    }
+
     void * addr;
     size_t size;
 
     bool failed_already;
+
+    // lock_range state: locked [lo, hi) byte offsets from addr, sorted and disjoint, and their total // wangqi modified 2026-12-12
+    std::vector<std::pair<size_t, size_t>> ranges;
+    size_t range_bytes = 0;
 };
 
 llama_mlock::llama_mlock() : pimpl(std::make_unique<impl>()) {}
@@ -1055,6 +1126,8 @@ llama_mlock::~llama_mlock() = default;
 
 void llama_mlock::init(void * ptr) { pimpl->init(ptr); }
 void llama_mlock::grow_to(size_t target_size) { pimpl->grow_to(target_size); }
+// wangqi modified 2026-12-12
+void llama_mlock::lock_range(size_t offset, size_t len) { pimpl->lock_range(offset, len); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mlock::SUPPORTED = true;

@@ -229,3 +229,9 @@ None within target (≤ 4B text): the range adds no architecture. Command-R / Co
 2. **REQUIRED after building**: none (no session cache invalidation).
 3. **Decide** open question 1 (vision caps) after the R1 measurements.
 4. **Recommended**: P10 sweeps; R1 / R2 suites on the macOS host; one iOS device load of a vision row and zonos3-mini.
+
+## Fork patches after this upgrade
+
+| Date | Files | Change |
+|---|---|---|
+| 2026-12-12 | `src/llama-mmap.h`, `src/llama-mmap.cpp`, `src/llama-model-loader.cpp` | `llama_mlock::lock_range(offset, len)`: with mlock, the loader locks each non-lazy tensor's page-rounded range instead of `grow_to(offs + size)`, which wired the whole file prefix including lazy tensors before the last non-lazy one (Qwen4-35B-A3B: ~37 GB analytic prefix -> 23.0 GB wired delta at 8K, mmap-only 22.3 GB). Ranges are unlocked in `~impl`; the `grow_to` prefix (CPU buffers, `llama-model.cpp`) is unchanged and still not unlocked (its buffers are freed before the lock object). Markers: `llama-mmap.h` 0 -> 1, `llama-mmap.cpp` 0 -> 7, `llama-model-loader.cpp` 3 -> 4. Plan `strata-memory-fixes` Part 3. |

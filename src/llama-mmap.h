@@ -72,6 +72,9 @@ struct llama_mlock {
 
     void init(void * ptr);
     void grow_to(size_t target_size);
+    // lock only [offset, offset + len) (page-rounded) instead of the whole prefix grow_to wires, so a lazy
+    // tensor that lies earlier in the file stays unwired; the ranges are unlocked in the destructor // wangqi modified 2026-12-12
+    void lock_range(size_t offset, size_t len);
 
     static const bool SUPPORTED;
 

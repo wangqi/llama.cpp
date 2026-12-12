@@ -1922,7 +1922,9 @@ bool llama_model_loader::load_all_data(
                 // locking a lazy tensor would fault all of it in, which is what lazy avoids
                 if (lmlocks && !lazy.has(cur)) {
                     const auto & lmlock = lmlocks->at(weight->idx);
-                    lmlock->grow_to(weight->offs + n_size);
+                    // lock only this tensor's pages: grow_to locked [0, end) and so also wired every lazy tensor
+                    // earlier in the file // wangqi modified 2026-12-12
+                    lmlock->lock_range(weight->offs, n_size);
                 }
 
                 auto & mmap_used = mmaps_used[weight->idx];
