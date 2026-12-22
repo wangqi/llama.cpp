@@ -346,6 +346,11 @@ void mtmd_subcontext::warmup_steps() {
     switch (model.proj_type) {
         case PROJECTOR_TYPE_DEEPSEEKOCR:
             {
+                // Unlimited-SVG has no tiles (preproc_max_tiles 0): the row below would be 0 pixels high and abort in build()
+                // wangqi modified 2026-12-22
+                if (model.hparams.preproc_max_tiles <= 0) {
+                    break;
+                }
                 // get_dummy_batch() is the global view, also reserve the widest row of tiles
                 const int tile_size = model.hparams.preproc_tile_size;
                 mtmd_image_f32 img;

@@ -24,6 +24,11 @@ session format is unchanged. P7 found **no forced fix** in the bridge or the app
 PTQ1_0 is now an upstream type (same id 143 and block layout as ours), but upstream refuses it on Metal; our kernels are
 kept and the refusal is removed.
 
+**Found by the P10 regression and fixed in the fork:** upstream #34947 (`e9be3d8f6`) makes the DeepSeek-OCR projector reserve memory
+for its widest row of tiles at load. Unlimited-SVG has no tiles (`preproc_max_tiles` 0), so that row was 0 pixels high and the load
+aborted. `mtmd_subcontext::warmup_steps()` now skips it for a model without tiles. *Verify after every merge:*
+`run_model_tests.py --gguf-only --only Unlimited-SVG`.
+
 ---
 
 ## New Features
