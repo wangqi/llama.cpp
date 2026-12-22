@@ -582,6 +582,9 @@ extern "C" struct lab_spec * lab_spec_init(struct llama_model * tgt, struct llam
         cp.cpuparams.n_threads       = llama_n_threads(ctx_tgt);
         cp.cpuparams_batch.n_threads = llama_n_threads_batch(ctx_tgt);
         cp.fit_params = false;
+        // common_model_params_to_llama overwrites use_extra_bufts, so pass the library default on: a draft model on the
+        // CPU must not be repacked into RAM on an iOS device either // wangqi modified 2026-12-22
+        cp.no_extra_bufts = !llama_model_default_params().use_extra_bufts;
         cp.speculative.types       = { type };
         // DFlash2 n_max clamp // wangqi modified 2026-12-07
         cp.speculative.draft.n_max = lab_spec_effective_n_max(*p, block_size);

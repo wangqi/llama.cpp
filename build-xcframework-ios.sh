@@ -118,6 +118,8 @@ check_required_tool "xcrun" "Please install Xcode and Xcode Command Line Tools (
 rm -rf build-apple
 rm -rf build-ios-sim
 rm -rf build-ios-device
+# wangqi modified 2026-12-22
+rm -rf build-ios-device-cpu-dotprod
 rm -rf build-macos
 rm -rf build-maccatalyst
 rm -rf build-maccatalyst-arm64
@@ -358,6 +360,13 @@ combine_static_libraries() {
         "${base_dir}/${build_dir}/tools/app-bridge/${release_dir}/libllama-app-bridge.a"
     )
 
+    # iOS device only: the pre-linked CPU variant (build_ios_cpu_variant) # wangqi modified 2026-12-22
+    if [[ "$platform" == "ios" && "$is_simulator" == "false" ]]; then
+        libs+=(
+            "${base_dir}/build-ios-device-cpu-dotprod/ggml-cpu-dotprod.o"
+        )
+    fi
+
     # libcommon for the app bridge: linked WITHOUT -force_load and with -dead_strip, so only the objects the
     # bridge references reach the dylib (plan 2.9: +2.2 MB stripped on iOS, no httplib symbol)
     # wangqi modified 2026-11-24
@@ -595,19 +604,69 @@ cmake -B build-ios-sim -G Xcode \
     -S .
 cmake --build build-ios-sim --config Release -- -quiet
 
+# CPU variants: the iOS device framework holds two copies of the CPU backend. libggml-cpu.a of the normal device build
+# is the baseline for A10-A12; the copy below uses dotprod + fp16 (A13, M1 and later), and ggml-cpu.cpp picks
+# one at run time (GGML_CPU_APPLE_VARIANTS). Simulator and macOS slices are unchanged. No i8mm copy: on an iPhone Duo
+# it was no faster than dotprod. The device arguments are shared so the copies differ only in the lines below.
+# wangqi modified 2026-12-22
+IOS_DEVICE_CMAKE_ARGS=(
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=${IOS_MIN_OS_VERSION}
+    -DCMAKE_SYSTEM_NAME=iOS
+    -DCMAKE_OSX_SYSROOT=iphoneos
+    -DGGML_METAL_TARGET_OS=ios
+    -DCMAKE_OSX_ARCHITECTURES="arm64"
+    -DCMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS=iphoneos
+)
+
+# build_ios_cpu_variant <name> <-march value>: writes build-ios-device-cpu-<name>/ggml-cpu-<name>.o
+# The pre-link (ld -r with an export list) is what makes this safe: it turns every symbol except
+# ggml_backend_cpu_reg_<name> into a local one. Without it the linker could merge a C++ template compiled for dotprod
+# into the baseline code and crash an old iPhone. -fno-common: ld -r cannot hide C tentative definitions
+# (ggml_table_f32_f16 and three more). wangqi modified 2026-12-22
+build_ios_cpu_variant() {
+    local name=$1
+    local arch=$2
+    local dir="build-ios-device-cpu-${name}"
+    local reg="ggml_backend_cpu_reg_${name}"
+    local obj="${dir}/ggml-cpu-${name}.o"
+    local flags="-fno-common -Dggml_backend_cpu_reg=${reg}"
+
+    echo "Building CPU variant ${name} (${arch}) for iOS devices..."
+    cmake -B "${dir}" -G Xcode \
+        "${COMMON_CMAKE_ARGS[@]}" \
+        "${IOS_DEVICE_CMAKE_ARGS[@]}" \
+        -DGGML_CPU_ARM_ARCH="${arch}" \
+        -DCMAKE_C_FLAGS="${COMMON_C_FLAGS} ${flags}" \
+        -DCMAKE_CXX_FLAGS="${COMMON_CXX_FLAGS} ${flags}" \
+        -S .
+    cmake --build "${dir}" --config Release --target ggml-cpu -- -quiet
+
+    echo "_${reg}" > "${dir}/exports.txt"
+    xcrun ld -r -arch arm64 \
+        -platform_version ios ${IOS_MIN_OS_VERSION} "$(xcrun --sdk iphoneos --show-sdk-version)" \
+        -force_load "${dir}/ggml/src/Release-iphoneos/libggml-cpu.a" \
+        -exported_symbols_list "${dir}/exports.txt" \
+        -o "${obj}"
+
+    # nm -gU lists every defined symbol the final link could still merge
+    local exported
+    exported=$(xcrun nm -gU "${obj}" | awk 'NF { print $NF }')
+    if [[ "${exported}" != "_${reg}" ]]; then
+        echo "ERROR: ${obj} must export only _${reg}, but exports:"
+        echo "${exported}"
+        exit 1
+    fi
+}
+
 echo "Building for iOS devices..."
 cmake -B build-ios-device -G Xcode \
     "${COMMON_CMAKE_ARGS[@]}" \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=${IOS_MIN_OS_VERSION} \
-    -DCMAKE_SYSTEM_NAME=iOS \
-    -DCMAKE_OSX_SYSROOT=iphoneos \
-    -DGGML_METAL_TARGET_OS=ios \
-    -DCMAKE_OSX_ARCHITECTURES="arm64" \
-    -DCMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS=iphoneos \
-    -DCMAKE_C_FLAGS="${COMMON_C_FLAGS}" \
-    -DCMAKE_CXX_FLAGS="${COMMON_CXX_FLAGS}" \
+    "${IOS_DEVICE_CMAKE_ARGS[@]}" \
+    -DCMAKE_C_FLAGS="${COMMON_C_FLAGS} -DGGML_CPU_APPLE_VARIANTS" \
+    -DCMAKE_CXX_FLAGS="${COMMON_CXX_FLAGS} -DGGML_CPU_APPLE_VARIANTS" \
     -S .
 cmake --build build-ios-device --config Release -- -quiet
+build_ios_cpu_variant dotprod "armv8.2-a+dotprod+fp16"
 
 echo "Building for macOS..."
 cmake -B build-macos -G Xcode \

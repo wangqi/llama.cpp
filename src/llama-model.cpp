@@ -3318,7 +3318,14 @@ llama_model_params llama_model_default_params() {
         /*.kv_overrides                =*/ nullptr,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
+        // iOS device build: no weight repacking by default. The dotprod CPU copy would repack, which copies the CPU
+        // weights into RAM instead of leaving them memory-mapped (1.1 GB model: 1,178 MB against 139 MB). A caller may
+        // still set it to true. // wangqi modified 2026-12-22
+#ifdef GGML_CPU_APPLE_VARIANTS
+        /*.use_extra_bufts             =*/ false,
+#else
         /*.use_extra_bufts             =*/ true,
+#endif
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,

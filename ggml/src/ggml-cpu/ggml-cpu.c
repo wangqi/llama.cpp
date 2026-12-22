@@ -16,6 +16,9 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#ifdef GGML_CPU_APPLE_VARIANTS // wangqi modified 2026-12-22
+#include "ggml-cpu-apple-redirect.h"
+#endif
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -438,6 +441,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
 };
 
 const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type) {
+#ifdef GGML_CPU_APPLE_VARIANTS // wangqi modified 2026-12-22
+    const struct ggml_cpu_apple_api * picked = ggml_cpu_apple_picked();
+    if (picked != NULL) {
+        return picked->get_type_traits(type);
+    }
+#endif
     return &type_traits_cpu[type];
 }
 
@@ -2943,6 +2952,13 @@ static void ggml_thread_cpumask_next(const bool * global_mask, bool * local_mask
 }
 
 void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
+#ifdef GGML_CPU_APPLE_VARIANTS // wangqi modified 2026-12-22
+    const struct ggml_cpu_apple_api * picked = ggml_cpu_apple_picked();
+    if (picked != NULL) {
+        picked->threadpool_free(threadpool);
+        return;
+    }
+#endif
     if (!threadpool) return;
 
     const int n_threads = threadpool->n_threads;
@@ -2989,6 +3005,13 @@ static void ggml_threadpool_resume_locked(struct ggml_threadpool * threadpool) {
 #endif
 
 void ggml_threadpool_pause(struct ggml_threadpool * threadpool) {
+#ifdef GGML_CPU_APPLE_VARIANTS // wangqi modified 2026-12-22
+    const struct ggml_cpu_apple_api * picked = ggml_cpu_apple_picked();
+    if (picked != NULL) {
+        picked->threadpool_pause(threadpool);
+        return;
+    }
+#endif
 #ifndef GGML_USE_OPENMP
     ggml_mutex_lock(&threadpool->mutex);
     if (!threadpool->pause) {
@@ -3001,6 +3024,13 @@ void ggml_threadpool_pause(struct ggml_threadpool * threadpool) {
 }
 
 void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
+#ifdef GGML_CPU_APPLE_VARIANTS // wangqi modified 2026-12-22
+    const struct ggml_cpu_apple_api * picked = ggml_cpu_apple_picked();
+    if (picked != NULL) {
+        picked->threadpool_resume(threadpool);
+        return;
+    }
+#endif
 #ifndef GGML_USE_OPENMP
     ggml_mutex_lock(&threadpool->mutex);
     if (threadpool->pause) {
@@ -3016,6 +3046,12 @@ struct ggml_cplan ggml_graph_plan(
           const struct ggml_cgraph * cgraph,
                                int   n_threads,
             struct ggml_threadpool * threadpool) {
+#ifdef GGML_CPU_APPLE_VARIANTS // wangqi modified 2026-12-22
+    const struct ggml_cpu_apple_api * picked = ggml_cpu_apple_picked();
+    if (picked != NULL) {
+        return picked->graph_plan(cgraph, n_threads, threadpool);
+    }
+#endif
 
     if (threadpool == NULL) {
         //GGML_PRINT_DEBUG("Threadpool is not specified. Will create a disposable threadpool : n_threads %d\n", n_threads);
@@ -3595,10 +3631,22 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
 }
 
 struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp) {
+#ifdef GGML_CPU_APPLE_VARIANTS // wangqi modified 2026-12-22
+    const struct ggml_cpu_apple_api * picked = ggml_cpu_apple_picked();
+    if (picked != NULL) {
+        return picked->threadpool_new(tpp);
+    }
+#endif
     return ggml_threadpool_new_impl(tpp, NULL, NULL);
 }
 
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
+#ifdef GGML_CPU_APPLE_VARIANTS // wangqi modified 2026-12-22
+    const struct ggml_cpu_apple_api * picked = ggml_cpu_apple_picked();
+    if (picked != NULL) {
+        return picked->graph_compute(cgraph, cplan);
+    }
+#endif
     ggml_cpu_init();
 
     GGML_ASSERT(cplan);
@@ -3961,6 +4009,11 @@ int ggml_cpu_has_f16c(void) {
 }
 
 int ggml_cpu_has_fp16_va(void) {
+#ifdef GGML_CPU_APPLE_VARIANTS // wangqi modified 2026-12-22
+    if (ggml_cpu_apple_picked() != NULL) {
+        return 1;
+    }
+#endif
 #if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
     return 1;
 #else
@@ -4025,6 +4078,11 @@ int ggml_cpu_has_neon(void) {
 }
 
 int ggml_cpu_has_dotprod(void) {
+#ifdef GGML_CPU_APPLE_VARIANTS // wangqi modified 2026-12-22
+    if (ggml_cpu_apple_picked() != NULL) {
+        return 1;
+    }
+#endif
 #if defined(__ARM_ARCH) && defined(__ARM_FEATURE_DOTPROD)
     return 1;
 #else

@@ -5,6 +5,12 @@
 #include "traits.h"
 #include "ggml-impl.h"
 #include "amx/amx.h"
+#ifdef GGML_CPU_APPLE_VARIANTS // wangqi modified 2026-12-22
+#include "ggml-cpu-apple-pick.h"
+#include "ggml-cpu-apple-redirect.h"
+#include "ggml-feats.h"
+#include <type_traits>
+#endif
 
 #include <cctype>
 #include <string>
@@ -215,6 +221,12 @@ static ggml_guid_t ggml_backend_cpu_guid(void) {
 }
 
 ggml_backend_t ggml_backend_cpu_init(void) {
+#ifdef GGML_CPU_APPLE_VARIANTS // wangqi modified 2026-12-22
+    const struct ggml_cpu_apple_api * picked = ggml_cpu_apple_picked();
+    if (picked != NULL) {
+        return picked->backend_init();
+    }
+#endif
     // initialize CPU backend now to avoid slowing the first graph computation
     ggml_cpu_init();
 
@@ -796,6 +808,23 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
         return (void *)ggml_backend_cpu_set_threadpool;
     }
 
+    // for the baseline copy of the iOS device build (ggml-cpu-apple-redirect.h) // wangqi modified 2026-12-22
+    if (strcmp(name, "ggml_threadpool_resume") == 0) {
+        return (void *)ggml_threadpool_resume;
+    }
+    if (strcmp(name, "ggml_graph_plan") == 0) {
+        return (void *)ggml_graph_plan;
+    }
+    if (strcmp(name, "ggml_graph_compute") == 0) {
+        return (void *)ggml_graph_compute;
+    }
+    if (strcmp(name, "ggml_get_type_traits_cpu") == 0) {
+        return (void *)ggml_get_type_traits_cpu;
+    }
+    if (strcmp(name, "ggml_backend_cpu_init") == 0) {
+        return (void *)ggml_backend_cpu_init;
+    }
+
     return NULL;
 
     GGML_UNUSED(reg);
@@ -808,7 +837,53 @@ static const struct ggml_backend_reg_i ggml_backend_cpu_reg_i = {
     /* .get_proc_address = */ ggml_backend_cpu_get_proc_address,
 };
 
+// iOS device build only: pick the CPU backend copy for this chip. A sysctl key that is missing or fails reads as false,
+// so an unknown chip gets the baseline code. // wangqi modified 2026-12-22
+#ifdef GGML_CPU_APPLE_VARIANTS
+extern "C" ggml_backend_reg_t ggml_backend_cpu_reg_dotprod(void);
+
+static const ggml_cpu_apple_api * ggml_cpu_apple_pick_api(void) {
+    const ggml_feats_arch64_runtime_t af = ggml_feats_get_arch64_runtime();
+    const int force = ggml_cpu_apple_parse_force(getenv("GGML_CPU_VARIANT"));
+    const int pick  = ggml_cpu_apple_pick(af.has_dotprod, af.has_fp16, force);
+
+    GGML_LOG_INFO("%s: CPU variant %s (dotprod = %d, fp16 = %d, force = %d)\n",
+        __func__, pick == 1 ? "dotprod" : "baseline", af.has_dotprod, af.has_fp16, force);
+
+    if (pick != 1) {
+        return NULL;
+    }
+
+    static ggml_cpu_apple_api api;
+    api.reg = ggml_backend_cpu_reg_dotprod();
+    const auto load = [](auto & fct, const char * name) {
+        fct = (std::remove_reference_t<decltype(fct)>) ggml_backend_reg_get_proc_address(api.reg, name);
+        GGML_ASSERT(fct != NULL);
+    };
+    load(api.backend_init,      "ggml_backend_cpu_init");
+    load(api.threadpool_new,    "ggml_threadpool_new");
+    load(api.threadpool_free,   "ggml_threadpool_free");
+    load(api.threadpool_pause,  "ggml_threadpool_pause");
+    load(api.threadpool_resume, "ggml_threadpool_resume");
+    load(api.graph_plan,        "ggml_graph_plan");
+    load(api.graph_compute,     "ggml_graph_compute");
+    load(api.get_type_traits,   "ggml_get_type_traits_cpu");
+    return &api;
+}
+
+const ggml_cpu_apple_api * ggml_cpu_apple_picked(void) {
+    static const ggml_cpu_apple_api * const picked = ggml_cpu_apple_pick_api();
+    return picked;
+}
+#endif
+
 ggml_backend_reg_t ggml_backend_cpu_reg(void) {
+#ifdef GGML_CPU_APPLE_VARIANTS // wangqi modified 2026-12-22
+    const struct ggml_cpu_apple_api * picked = ggml_cpu_apple_picked();
+    if (picked != NULL) {
+        return picked->reg;
+    }
+#endif
     // init CPU feature detection
     ggml_cpu_init();
 
