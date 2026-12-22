@@ -220,6 +220,23 @@ MUL_MAT / MUL_MAT_ID / GET_ROWS auto-merged to upstream's form with no PrismML d
 pre-merge baseline. PrismML's prism branch had 52 new non-merge commits; none were picked (the Metal decode
 mat-vec commits afd94dc76, 1bea4d8d3 and e4ec485b6 are a separate task).
 
+### The b13605 merge (2026-12-22): upstream now owns PTQ1_0
+
+Upstream landed `PTQ1_0` (#29672) with the same type id (143), ftype and block layout as ours, on CPU only. PQ2_0 is still ours alone.
+
+- **`PTQ1_0` core is upstream code now** (type table, CPU kernels, quantize, loader, gguf-py). The auto-merge left both copies
+  side by side with no conflict marker; ours were removed. On a later merge take the upstream side for it.
+- **The `PTQ1_0` Metal kernels are still ours.** Upstream ships none, so it declines the type in two places of
+  `ggml-metal-device.m`: `ggml_metal_supports_mul_mat_op()` and the `GET_ROWS` case. Both exclusions are removed here. **Check
+  both after every merge:** if one comes back, those mat-muls fall to the CPU with no error, only slowly.
+- `tests/test-backend-ops.cpp` was split into `tests/test-backend-ops/`; our PQ2_0 cases live in `common.{h,cpp}` and `gemm.cpp`.
+- mtmd links a compiled `vendor::wuffs`; `build-xcframework-ios.sh` merges `libvendor-wuffs.a`.
+- CUDA PQ2_0 / PTQ1_0 moved to upstream refactored files and is not compiled or tested.
+
+Check, on a machine with a Metal GPU, also with `GGML_METAL_TENSOR_ENABLE=1`:
+`test-backend-ops -b MTL0 -o MUL_MAT -p "pq2_0|ptq1_0"` (112/112 here; quantized src0 with F16 src1 is "not supported" for every
+quant type), then the same for `MUL_MAT_ID`, `GET_ROWS` and `CPY`.
+
 ### Vulkan is declined on purpose
 
 `ggml-vulkan.cpp` and the Vulkan shaders conflicted heavily. We build no Vulkan backend for any

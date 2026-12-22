@@ -1,237 +1,303 @@
-# llama.cpp Upgrade: b12978 → b13057 (user version stays v1.1.1)
+# llama.cpp Upgrade: b13057 → b13605 (user version v1.1.1 → v1.2.0)
 
-**Date:** 2026-12-07
-**Commits in range:** 106 upstream commits (`c59af87cb`, b12978 → upstream `aa16847d7`, b13057), merged onto our
-`984bc8d86` (fork master, "v1.1.1 (b12978)"). No new upstream release tag: the user version stays **v1.1.1**, only
-the build number moves.
+**Date:** 2026-12-22
+**Commits in range:** 529 upstream commits (`aa16847d7`, b13057 → `de66854b3`, b13605), merged onto our `da9c4486f`
+(fork master, "v1.1.1 (b13057)" plus the 2026-12-12 mlock patch).
 **Integration doc:** `helper/docs/llama_cpp.md` (speculative decoding: `helper/docs/llama_speculative.md`, audio:
 `helper/docs/llama_audio.md`) ·
-**Consumers:** `thirdparty/llamacpp_swift/Sources/`, `ai/AIChatModel.swift`, `ai/AIChatModelBase.swift`,
-`libs/GGUFileStructure.swift`, `ai/tool/parser/`, `libs/audio/llamaaudio/`, `tools/app-bridge/` (our `lab_*` shim,
-links libcommon)
+**Consumers:** `thirdparty/llamacpp_swift/Sources/`, `ai/AIChatModel.swift`, `libs/GGUFileStructure.swift`,
+`libs/audio/llamaaudio/`, `testcases/engines/`, `helper/scripts/model_regression/`, `tools/app-bridge/` (our `lab_*`
+shim, links libcommon)
 
-The previous file in this slot described b12816 → b12978; it is in git history at `984bc8d86`.
+The previous file in this slot described b12978 → b13057; it is in git history at `da9c4486f`.
 
-A maintenance range: no new text architecture, no public API change (one doc comment in `llama.h`), no new
-`GGML_TYPE_*` id, no session-format change, two conflicts (both PrismML, resolved in P3). Nothing in the engine is
-a build break for the bridge or the app (P7: **no forced fix**). The change **users can notice** is in mtmd
-(`489b7443e`, "enforce no_realloc"): every vision projector now has a **default image-token cap** and the warmup
-reserves the encoder compute buffer at that cap, so large images are downscaled more for Gemma 4 (1120 → 280 tokens),
-Qwen-VL / LFM3-VL (→ 46×46) and PaddleOCR-VL / Youtu-VL (→ 2116 merged tokens), and the mmproj load reserves more
-memory for models whose old warmup was small (R1). The same commit sizes the **audio** warmups to the longest
-reference / chunk and makes the LFM3 audio encoder run in pieces (R2).
+A large range with a small API surface: every public header change is an addition, no default in
+`llama_context_default_params()` or `mtmd_context_params_default()` changed, no `GGML_TYPE_*` id is new to us, and the
+session format is unchanged. P7 found **no forced fix** in the bridge or the app. What can change results or memory:
+
+- the BPE pre-tokenizer engine was rewritten, and some patterns were corrected (R1);
+- vision / audio embeddings now stay on the GPU, and images decoded by mtmd use Wuffs instead of stb (R2);
+- a draft context shares the compute buffers of its target, with a new assert on the free order (R4);
+- DFlash2 gained the `dflash.target_feature_tap` key. Our existing draft file has no such key, so it still loads and
+  still reads the old feature (R3).
+
+PTQ1_0 is now an upstream type (same id 143 and block layout as ours), but upstream refuses it on Metal; our kernels are
+kept and the refusal is removed.
 
 ---
 
 ## New Features
 
 ### New Text Model Architectures
-None. No `src/models/*.cpp` was added. Changes to existing architectures:
 
-| Model | PR | Notes |
-|-------|-----|-------|
-| qwen4exp (Qwen4-35B-A3B) | #33778 `0a069810e`, #33702 `a105b1924` | MTP `nextn.hnorm` is now one RMSNorm over the whole `hc*n_embd` residual (was per hc stream), `eh_proj` one matmul over all streams × tokens. Target output unchanged; draft acceptance improves. Our separate head `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` stores `blk.40.nextn.hnorm.weight` as `[8192]` (= 4 × 2048, read with gguf-py in P6) → loads with the new `{hc_dim}` shape, **no re-conversion**. |
-| qwen4exp | #33786 `db7654fe6` | control vectors applied (`build_cvec`). We do not use control vectors. |
-| qwen35 / qwen35moe | #29143 `04b24aa53` | optional `d2t` draft-vocabulary trim for the MTP head (smaller LM head, logits scattered back to full vocab). Only with a `d2t` tensor in the GGUF; our `qwen3.5-4b-mtp` row has none → no change. |
-| spark2-5, k2-horizon, muse-spark, muse-glimmer, ricursive | #33734 `3bf411934` | last-layer token crop before gate / `o_proj` (prefill speed). Not in our catalogue. |
-| qwen (Qwen 1), exaone | #33693 `15dd330d5` | `layernorm_rms_eps` falls back to `layernorm_eps` when missing. Load-only; no catalogue row. |
-| command-r, cohere2 | #33896 `5bc3f57a4` | untied `lm_head`. All > 4B. |
-| grovemoe | #33071 `321f8bba0` | adjugate-expert routing fix. > 4B. |
-| Gemma 4 assistant | #33659 `4066b9d40` | `-sm tensor` head placement only (multi-device); no effect on Apple. |
+| Arch | Model | Commit | Notes |
+|---|---|---|---|
+| `aion` | Aion Instruct | #34205 `77aef257b3` | 2.3B GGUFs exist |
+| `quark` | Quark | #34041 `6a72ead811` | 16-layer hybrid: 12 local layers (SWA 256 + gated short conv), 4 global; 1M-context variants, 150M |
+| `clef2` | Clef-2 | #34533 `19e27494b7` | 55.6B; server / large Mac only |
+| `nemochonk` | Mistral NemoChonk Nano / Flash | #35028 `80ca635e13` | sparse attention, vision; built-in MTP (#35052 `3ea58b123c`), recurrent rollback (#35206 `67c5ad3dd5`). Nano is 95B-A7B |
+| `cohere_asr_v2` | Cohere Transcribe 2.0 / 2.0 nano | #34034 `7bc939427c` | audio encoder in the mmproj + text decoder with cross attention |
+
+Renamed: `kolibri1` → `bienenelfe1` (old GGUFs still load). Converter-only support: Mage-VL, MiniMind (#34536),
+minicpm5moe, Relic-Y2K-20B, Nemotron 3.5 Decision 8B, Spark2.5 DSpark.
+
+Changes to architectures we ship:
+
+| Model | Commit | Notes |
+|---|---|---|
+| qwen35 | `4b6414fa9`, `79513e8fb` | last-layer token crop happens earlier: prefill speed |
+| qwen4exp | `b046a8d2d` | Hadamard-folded weights enabled |
+| qwen4exp | `d521ac526` | QSA row lists use an internal op Metal does not have; a probe keeps Metal on the mask path |
+| qwen4exp | `d820375bd` | direct depthwise PLE conv, BF16 on Metal |
+| qwen4exp, deepseek4 | #34462 `77ea610b2` | `n_embd_nextn` separated from `n_embd_out`; MTP rows use `llama_model_n_embd_nextn` |
+| qwen2vl | `3b602ce5b` | reads the RMS eps from the file |
+| lfm2 | `64812a72b` | keeps logits in embeddings mode |
 
 ### Metal
-- Native **F8_E4M3** (#33533 `a0292428f`, #33999 `5c28615b8`): dequant + MUL_MAT / MUL_MAT_ID / GET_ROWS / CPY / ADD /
-  FLASH_ATTN_EXT, new `fa_f8_e4m3.metal` / `fa_vec_f8_e4m3.metal`; lightning indexer F8 (#33911), sparse FA for F8 KV
-  (#33990 `c0bdc415b`, #34025 `553923ee5`). F8 is a software dequant (no hardware fp8), so it compiles into the
-  precompiled metallib for every slice.
-- FA memory / correctness: F16 dequant scratch no longer reserved for **non-quantized KV** (#33915 `05446fd8b`) —
-  smaller compute buffer for our default F16 KV; scratch skipped on the sparse path (#33978 `d0be57c5e`); kv_rows
-  buffer sizing with `ggml_row_size` for quantized KV (#33887 `c8abb2d84`); bf16 K/V and partial-chunk fixes on the
-  kv_rows (sparse attention) path (#33608 `a4e5552db`). The kv_rows path serves the DSV4-style sparse indexer only.
-- Direct `mul_mm` tensor path for F16/BF16 src0 (#33917 `64655fba1`, tensor-API devices). P3 checked the PrismML
-  instantiations in `mul_mm_tensor.metal` survive.
-- Removed unused `FA_TYPES` macros (#33895).
+- BF16 op support in more kernels (`5ceda6dfc`), BF16 IM2COL (#34283), TQ1_0 mat-mul (`8f504eec6`), faster k-quant MoE
+  mat-vec (`e3f4539a8`), tiled transposed copies (`fae5626b7`).
+- Fixes: flash-attention `kv_rows` (`c873d177e`), CONV_TRANSPOSE_1D contiguity (`15a95b76b`), argmax -1 (`666841044`),
+  NORM fusion rejected when the result is reused (`a420321aa`), half-open memory ranges (#34985 `b8d32bd4f`, our patch
+  absorbed).
+- MetalKit is no longer needed by ggml-metal (#34287 `a1798caa4`).
 
 ### Shared ggml / llama
-- `llama_decode` returns **-1** instead of aborting when a batch exceeds `n_batch` (or `n_ubatch` for non-causal)
-  (#30523 `d293b7dad`). A causal context caps `n_batch` at `n_ctx`, so an app that asked for `n_batch > n_ctx` and sent
-  a full chunk used to crash.
-- Scheduler: an in-place op is placed on a backend that can write its view source (#33716 `4f4b5b261`, new
-  `GGML_ASSERT` if none can); allocator reuses view parents in place again (#34030 `866dc60a3`, changes which Metal
-  fusions fire on some MoE reductions); zero-size async reads skipped (#33709); models stop using explicit
-  `_inplace` ops (#33721 `e86f02bcd`).
-- Vocab: `llama_detokenize` accumulates in 64-bit and returns `INT32_MIN` on overflow (#33802 `dd3417bdc`).
-- MoE expert cache: pipelined direct-I/O uploads, host pinning (#33698, #33612, #33966). Server / desktop only.
-- CPU: f8_e4m3 split into generic + arch-specific (x86 SIMD), SVE `gemv_q5_K_8x8`, s390x kernels.
+- KV cache is recreated when automatic flash attention resolves to off (`8f3abefc7`); `create_memory` moved into the
+  model classes (`b8cf501a3`).
+- A draft / MTP context shares the compute buffers of its target (`d316259b1`, `c000059b9`): less memory for
+  speculation. `LLAMA_SHARE_COMPUTE_BUFFERS=0` turns it off.
+- mmap prefetch is skipped when the non-lazy bytes exceed RAM (`cb892788b`); the scheduler grows in place (`2ce91a907`).
+- Hardening: divide-by-zero guards when loading a GGUF (`a46f1ce76`, `2335c5adf`, `9bd3b9611`), `pooling_type` validated
+  (`03d923fdb`), LoRA with a wrong expert count rejected (`5e13c87f2`), graph-build exceptions caught.
+- Vocab: `std::regex` replaced by a dedicated pre-tokenizer engine (`af0cdb0a1`, new `src/llama-vocab-regex.cpp`), then
+  pattern corrections (`517de4be6`, `38551e82b`, `f9e6c2572`) and byte fallback for UGM (`518320e0f`).
+- Faster grammar sampling (`cbb75a96b`); exact GELU fix on CPU (`a902b6a89`).
+- PTQ1_0 core, CPU, loader and quantize support (#29672 `dc93509ad`).
 
-### mtmd / audio (reaches `libs/audio/llamaaudio/` and `LLaMa_MModal.swift`)
-- **"enforce no_realloc"** (#33377 `489b7443e`): `set_warmup_n_tokens` replaced by `set_default_max_tokens` /
-  `set_default_max_patches` (cap = 46×46×4 encoder patches). The default image max is lowered unless the caller sets
-  `image_max_tokens`; the warmup reserves exactly that max, so no image needs a bigger buffer than the warmup. Zero
-  padding / `img_break` rows built without uninitialised tensors (NaN fix). Aborting on a realloc happens only with
-  `GGML_SCHED_NO_REALLOC` (CMake option, OFF in our script).
-- Audio warmups sized to the real maximum: Parakeet / LFM2A / D1Omni chunk 30 s (LFM2A was 1 s, its preprocessor now
-  normalises each 30 s chunk separately), Zonos3 60 s reference, PocketTTS / VoxCPM2 / Fish-S2 30 s, Chatterbox 10 s,
-  Muse-Spark receptive field. `mtmd_audio_log_mel_reserve` at warmup.
-- Generation paths split into fixed-size passes: VoxCPM2 rows of 64, Yue2 projections 512 rows / VAE 160 rows,
-  Soprano windows; new per-call limits (tiny_voca 512 tokens, Yue2 VAE, Music3 200-frame window) return an error
-  instead of reallocating.
-- LFM3 audio encoder (`lfm3a.cpp`) encodes long clips in pieces through the streaming state (`encode_pieces`).
+### mtmd / audio
+- Image files are decoded by Wuffs, not stb (`442cadfdc`, `902e806a6`): jpg, png, gif, bmp, tga, pnm. WebP is still not
+  decoded.
+- `mtmd_helper_eval_chunk*` passes embeddings to the language model on the device (#35055 `7e9975545`), through a GPU
+  output buffer reserved at warmup; it falls back to host copies with a warning.
+- Flash-attention K / V are cast to F16 before the permute (`08c00f2be`); warmup sizes grow slightly for the MiniCPM-V /
+  UHD family.
+- Very thin images: the long edge is cut to stay under the pixel limit (`15f00d216`: MiniCPM-V, LFM2, Nemotron Omni).
+- LFM3 audio: one code table per codebook in generation (`ad4b0a309`).
+- Crash fixes: too-short audio returns an error (`ead0e29bd`), very short Qwen3-TTS voice clips (`e13eac106`),
+  Chatterbox heap overwrite (`9a0a0c97b`).
+- New projectors: Cohere Transcribe 2.0, Reverb TTS (#34638 `10c7501118`), Phonon TTS (#34439 `64bcbc3de5`), Fish Audio
+  realtime1-mini (#34738 `6db3c5787f`, audio in / text out), muse-glimmer-1.5 vision and video, MiniCPM-V 4.7.
 
-### Jinja / chat (upstream `common/jinja` + `common/chat`, used only by our `lab_*` TTS / ASR prompts)
-- `{{ x }}` writes floats like Python `str()` (#33820 `ad10e73c0`); `value_compare` honours the operator for every
-  value pair (#33884 `b3dceabe7`).
-- Media marked with a jinja bitmask (#33555 `8b8de44c2`): `common_chat_prompt_part.is_input` → `mark` + `is_input()`,
-  new `media_marker`. The shim uses none of these members (P3).
-- qwen3-coder parser: named `tool_choice`, empty string parameter (#33701, #33772). Server-side only; our tool-call
-  parsers are Swift (`ai/tool/parser/`).
+### Jinja / chat (reach only our `lab_*` TTS / ASR prompts)
+- Chat parsers refactored into `common_chat_dialect` (#35332 `12e4ac331`); jinja fixes for the `int` filter, tuples,
+  `indent`, `in`, `dictsort` and member numerics.
+- Qwen3-ASR (#34309 `50283ac0e2`): the preset gained `assistant_prefix` (`language <Name><asr_text>`) for a known language.
+  `lab_asr_inputs` does not read it, so our prompt is unchanged (see Opportunities).
 
 ### Third-party / UI / other backends
-- `vendor/cpp-httplib` 0.70.0 (#33829) — not linked into our framework (see Build Script Comparison).
-- Large web-UI churn (`ui/`), CUDA / Vulkan / SYCL / HIP / Hexagon / OpenVINO / RPC work: not on Apple.
+- Vendor: Wuffs added, stb removed, cpp-httplib 0.71.0, BoringSSL bump. Web UI, server, CUDA, Vulkan, SYCL, HIP, Hexagon,
+  OpenVINO and RPC work is not on Apple. CLI tools keep their config in `~/.config/llama` now (#35229); the app is not
+  affected.
 
 ---
 
 ## API Changes
 
 ### `include/llama.h`
-- **Changed (doc only)**: `llama_detokenize` documents `INT32_MIN` on overflow. The bridge never calls
-  `llama_detokenize` (it uses `llama_token_to_piece`, unchanged); no impact.
+- **Added:** `llama_context_params.kv_offload_dir` (`const char *`, default `nullptr`, Linux / macOS, experimental). It
+  is **mid-struct**, after `moe_cache_cpu_share`; our `n_kv_vram_cells` is still the last field.
+- **Added:** `struct llama_model_probe_data`, `llama_model_quantize_params.dkl_probes`, `llama_model_n_embd_nextn()`,
+  `llama_model_n_layer_swa()`, `LLAMA_FTYPE_MOSTLY_PTQ1_0 = 143` (was our line).
+- Removed / renamed: none.
 
-### `ggml/include/ggml.h`, `ggml/include/gguf.h`, `tools/mtmd/mtmd.h`, `tools/mtmd/mtmd-helper.h`, `tools/mtmd/clip.h`
-- **Unchanged.** No new `GGML_TYPE_*` (F8_E4M3 43, PQ2_0 142, PTQ1_0 143, COUNT 144 — all already in
-  `libs/GGUFileStructure.swift`), no ftype change.
+### `ggml/include/ggml.h`
+- `GGML_TYPE_PTQ1_0 = 143`, `COUNT = 144`, ggml ftype 129: now upstream, same values. **Added:**
+  `ggml_set_compute_type` / get, `ggml_set_type`.
+
+### `tools/mtmd/mtmd.h`, `mtmd-helper.h` (`clip.h` unchanged)
+- **Added:** `mtmd_batch_clear`, `mtmd_batch_transfer_output`, `MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER`,
+  `MTMD_GEN_AUDIO_TYPE_REVERB`; helper: video `stored_width` / `stored_height`, `no_pixel_aspect`,
+  `audio_resample_sinc`, `mtmd_helper_decode_batch_chunk` and a range callback.
 
 ### Behavioural API changes (no signature change)
-- `llama_decode`: -1 for an oversized batch instead of abort (see Risk L1).
-- `mtmd_init_from_file`: default `image_max_tokens` (-1 = "from metadata") now resolves to the new caps (Risk R1).
-- `common/chat.h` (libcommon, linked by the shim): `common_chat_prompt_part` members changed; shim unaffected (P3).
+- `~llama_context` asserts that no child context is alive: free the draft **before** its target (R4).
+- The GGUF writer always writes 4 dimensions (#31845 `70c67e1cf`): newly made files have trailing 1s.
+- Image token limits: the limit and default-max lines are identical to b13057.
+- Target layer ids of a draft must be in `[0, n_layer]` and widths must match, else context creation throws
+  (`c0c90515a`); the bridge returns this as an error.
 
 ### State Save/Load Behavioral Changes
-- `LLAMA_SESSION_VERSION` / `LLAMA_STATE_SEQ_VERSION` unchanged; `llama-kv-cache.cpp`, the recurrent memory and the
-  state code in `llama-context.cpp` are untouched in the range. **No session cache invalidation.**
+`LLAMA_SESSION_VERSION` (11) and `LLAMA_STATE_SEQ_VERSION` (4) are unchanged. **No session cache invalidation.**
 
 ---
 
-## Risk Assessment — 8 risks (0 high, 2 medium, 6 low)
+## Speculative decoding (Mac only in the app)
 
-### MEDIUM: R1 — vision image-token caps and warmup reserve (`489b7443e`)
-**Problem:** with `image_max_tokens` left at -1 (our `LLaMa_MModal.swift` does not set it), the new defaults apply:
-Gemma 4 V (E2B / E4B rows) max 1120 → **280** tokens; Qwen2/2.5/3-VL, LFM3-VL, GLM4V… → 46×46 = 2116; PaddleOCR-VL
-(merge 2) max from metadata → **2116**, warmup 784 → 2116 tokens; Youtu-VL max 62 500 → **2116**, warmup 256 → 2116.
-Large images (documents, screenshots) get fewer tokens — OCR on dense pages may lose detail — and the mmproj load
-reserves the larger encoder compute buffer up front (iOS memory at load goes up for PaddleOCR-VL / Youtu-VL; peak memory
-for a large image goes *down*, as it can no longer realloc past the cap).
-**Verify:** `GGUFVisionModelTests` + `VideoFrameMtmdTests` on the macOS test host (adapter P10 command) vs P1; read the
-`mtmd` / `clip` "compute buffer size" log lines for LFM3-VL-2B, PaddleOCR-VL-1.6, Gemma-4-E2B mmproj against the P1 log;
-one document-OCR prompt on PaddleOCR-VL compared with P1. **Status:** needs P10. **Decision:** open question 1.
+| Commit | Effect |
+|---|---|
+| #33695 `6d44fea7e` | Reads the optional string key `dflash.target_feature_tap`. `attn_input`: the draft gets the attention input (only qwen4exp exposes it, other targets throw). `layer_input` or **absent**: the previous behaviour (stream mean). Any other value throws. |
+| #34791 `e24105dc9` | Converter only: exports the draft vocabulary, pre-tokenizer `qwen4` instead of `qwen35`. No runtime effect. |
+| #35371 `58b4833a3` | DFlash2 graph uses views / broadcast instead of copies. No key or tensor change. Upstream says validation is pending. |
+| #34340 `f294bd888` | Only DSpark drafts with a Markov context. Our bridge refuses those. |
+| #34461 `60322a5cc` | Device pinning of the Qwen4 hyper-connection norm when layers are split over devices. No effect on one GPU. |
+| #35226 `eb5ae1050` | The device-embedding check looks at the draft model's own devices. No effect when draft and target are both on Metal; a CPU draft with a GPU target may use host copies. |
 
-### MEDIUM: R2 — llamaaudio preprocessing / warmup sizes (`489b7443e`)
-**Problem:** shipped rows are zonos3-mini, pocket-tts-english, qwen3-asr 0.6b/1.7b, granite-speech-4.1-2b-plus,
-lfm3-audio-2b asr/tts (iOS + Mac), qwen3-tts-1.7b-base, vibevoice-asr (Mac). Warmup now reserves the longest reference
-(Zonos3 60 s fbank, PocketTTS 30 s) → more memory at load; LFM3 audio encodes long clips in pieces (stated
-equivalent: "a zero state gives the same result as encoding the whole clip"); the conformer preprocessor (LFM2A /
-D1Omni, not shipped) now chunks at 30 s.
-**Verify:** `./run_tests.sh LlamaAudioCatalogueRegressionTests LlamaASRTests LlamaASRPromptTests LlamaTTSPromptTests
-LlamaAudioGenCPUTests LlamaVoiceCloneRenderTests` (macOS host), compare transcripts / WAV checks with P1; iOS memory at
-load of zonos3-mini on a device (`LlamaTTSDeviceRenderTests`) if available. **Status:** needs P10.
+`dflash2-Qwen4-35B-A3B-Q8_0.gguf` (header read) has **no** `target_feature_tap` and `pre = qwen35`. By code reading it loads
+unchanged, and it keeps receiving the stream mean: the merge alone does not change the feature it reads.
+`mtp-Qwen4-35B-A3B-Q4_K_M.gguf` has the shapes the new loader expects and needs no new key.
 
-### LOW: L1 — `llama_decode` returns -1 instead of aborting (`d293b7dad`)
-Every bridge caller already checks the status: `LLaMa.decodeChunk` treats `< 0` as fatal (`lastDecodeError`, returns
-false), warmup / bench log `rc != 0`, `spm_llama_decode` returns it, `LlamaAudioASR` / `mtmd_helper_eval_chunks` check
-their result, the shim's `lab_spec_step` logs `rc` and fails. Nothing caught or relied on the abort. The one path that
-could hit it: `LLaMa.batchSize = max(64, sampleParams.n_batch)` while llama caps `n_batch` at `n_ctx` — a context smaller
-than `n_batch` (or `n_batch < 64`) now fails the turn with an error instead of crashing. **Verify:** regression sweeps.
+---
 
-### LOW: L2 — Qwen4 MTP head numerics (`0a069810e`, `a105b1924`)
-Head GGUF shape checked (`hnorm [8192]`), loads. Draft logits change (acceptance should rise), target output unchanged.
-**Verify:** `TEST_RUNNER_LLAMASPEC_QWEN4=1 ./run_tests.sh LlamaSpecSpeedTests LlamaSpecDecoderTests` (Mac, weights on
-`/Volumes/ssd2t`), or the `--spec` probe; acceptance ≥ the 2026-12-07 record (0.963 n1).
+## Risk Assessment: 10 risks (0 high, 5 medium, 5 low)
 
-### LOW: L3 — Metal FA scratch / F8 kernels / direct mul_mm
-`05446fd8b` drops the F16-dequant scratch for non-quantized KV (our F16 default) — less memory, same kernel; the
-F8 kernels grow `default.metallib`. **Verify:** regression generate sweep vs P1; `test-backend-ops -o FLASH_ATTN_EXT`
-on a Mac build; metallib size in the P5 log.
+### MEDIUM: R1 — pre-tokenizer engine and pattern corrections
+**Problem:** every BPE model goes through new code. Intended changes: `tekken` (both Ministral 3 rows) now follows Unicode
+case for non-ASCII letters; `youtu` (Youtu-LLM, Youtu-VL) and others get digit / script corrections. Tokens for non-ASCII
+text can differ from b13057, normally toward the reference tokenizer.
+**Verify:** generate and tool-call sweeps vs P1; `ToolCallReplayTests`; tokenize one accented, one Cyrillic and one CJK
+sentence with Ministral-3-3B and Youtu-LLM-2B on the old and new `llama-tokenize`, and compare differences with the HF
+tokenizer.
 
-### LOW: L4 — scheduler in-place placement + allocator view reuse (`4f4b5b261`, `866dc60a3`)
-New `GGML_ASSERT(*cur_backend_id != -1)` fires only if no backend can write a view source; on Apple Silicon Metal
-buffers are shared (host) so CPU can always write. Fusion changes on MoE reductions. **Verify:** regression on a MoE
-row and a PrismML (Bonsai PQ2_0 / PTQ1_0) row — PTQ1_0 CPY falls back to CPU.
+### MEDIUM: R2 — vision path: device embeddings, output buffer, Wuffs
+**Problem:** embeddings no longer pass through the host. Projectors with batch support reserve an extra GPU buffer of
+about `n_embd_mmproj × 4 × 1024` bytes at load. Wuffs is used when the bridge falls back to
+`mtmd_helper_bitmap_init_from_file`; jpg pixels may differ slightly.
+**Verify:** `GGUFVisionModelTests`, `VideoFrameMtmdTests` on the macOS host vs P1; one page of document OCR on
+PaddleOCR-VL-1.8; search the log for the host-fallback warning; read the mmproj compute-buffer lines against P1. Load
+memory on iOS needs a device.
 
-### LOW: L5 — detokenize overflow (`dd3417bdc`)
-Bridge uses `llama_token_to_piece` only (unchanged). No action.
+### MEDIUM: R3 — DFlash2 graph change, tap unchanged
+**Problem:** `58b4833a3` rewrites the DFlash2 graph and upstream had not finished validating it. Separately, our draft
+still gets the old feature, so low acceptance from that cause stays.
+**Verify:** `TEST_RUNNER_LLAMASPEC_QWEN4=1 ./run_tests.sh LlamaSpecSpeedTests LlamaSpecDecoderTests`, and the `--spec`
+probe: acceptance not below P1, output equal to plain greedy decoding.
 
-### LOW: L6 — jinja float / compare fixes (`ad10e73c0`, `b3dceabe7`)
-Reach only the `lab_*` TTS / ASR prompts (the chat path renders with swift-jinja). ASR audio length is formatted in C
-(`%.2f`), not by jinja. **Verify:** `LlamaTTSPromptTests`, `LlamaASRPromptTests` goldens.
+### MEDIUM: R4 — shared compute buffers and free order
+**Problem:** freeing a target while its draft context lives now aborts the app. `LLaMa.swift` closes the spec decoder first
+in both paths (`reset_context` 1777 before `llama_free` 1783; `destroy_objects` 2132 before ~2142), so it is safe today.
+**Verify:** with MTP and with DFlash2: load, generate, reset, generate, switch model, release; no
+`ctx_children.empty()` assert; log shows "sharing the compute buffers of the parent context".
+
+### MEDIUM: R5 — PrismML types stay on the GPU
+**Problem:** upstream declines PTQ1_0 on Metal. P3 removed both exclusions; if a later merge brings them back, mat-muls go to
+the CPU with no error.
+**Verify:** `test-backend-ops -b MTL0 -o MUL_MAT -p "pq2_0|ptq1_0"`, also `MUL_MAT_ID`, `GET_ROWS`, `CPY`, and again with
+`GGML_METAL_TENSOR_ENABLE=1`; read the `N/N tests passed` line. Bonsai 1.7B / 4B / 8B generate speed vs P1.
+
+### LOW: L1 — llamaaudio
+LFM3 audio TTS uses new code-table indexing; very short clips now return an error. **Verify:**
+`LlamaAudioCatalogueRegressionTests LlamaASRTests LlamaASRPromptTests LlamaTTSPromptTests LlamaAudioGenCPUTests
+LlamaVoiceCloneRenderTests` vs P1.
+
+### LOW: L2 — Metal kernel changes
+MoE mat-vec, transposed copy, BF16 and IM2COL kernels changed; `conv.metal` was merged by hand. **Verify:**
+`test-backend-ops -b MTL0 -o IM2COL` and `-o CPY`; generate sweep with one MoE row.
+
+### LOW: L3 — Wuffs link
+The framework does not link without `libvendor-wuffs.a`. **Verify:** the xcframework build ends with no undefined `wuffs`
+symbol, for each slice.
+
+### LOW: L4 — `create_memory` refactor with our tiered-KV argument
+**Verify:** generate sweep covers a hybrid row (LFM3-1.7B), a recurrent-hybrid row (Qwen3.5) and a plain row; session
+save / restore on one of them.
+
+### LOW: L5 — log text parsed by `model_regression`
+The strings in `speculative.py` / `run_model_tests.py` were checked in the merged source: "exceeds the trained block size",
+"adding speculative implementation", "decoded … speed", `n_drafted`, `n_accept`, "eval time" are present. **Verify:** one
+regression row and one `--spec` row report non-empty speeds.
 
 ---
 
 ## Build Script Comparison
 
 | Aspect | Official `build-xcframework.sh` | Our `build-xcframework-ios.sh` |
-|--------|--------------------------------|-------------------------------|
-| Platforms | iOS, macOS, visionOS, tvOS | iOS, macOS, Mac Catalyst only |
-| Metal kernels | embedded library | precompiled `default.metallib` (+ `ggml-tensor.metallib`) from `METALLIB_KERNEL_SOURCES`; the two new `fa_f8_e4m3.metal` / `fa_vec_f8_e4m3.metal` entries are picked up by the list, no script change |
-| cpp-httplib | n/a | 0.70.0 bump irrelevant: `common` links it PRIVATE for `download.cpp`; our dylib force-loads only `combined.a` and links libcommon with `-dead_strip`, the shim references no download / httplib object (the optional `libcpp-httplib.a` adds no symbol) |
-| Upstream CMake drift | `GGML_SYCL_XMX_EMULATION` (SYCL, OFF) | n/a on Apple |
-
-`build-xcframework.sh` is unchanged upstream; root / `ggml` / `src` / `tools/mtmd` / `common` CMake changes are the
-two kernel entries and the SYCL option only. **No structural changes.** After P5: `nm -gU` on the framework binary
-should show no `httplib` symbol.
+|---|---|---|
+| Wuffs | adds `libvendor-wuffs.a` (#34654 `fc235780d`) | same line added to `combine_static_libraries` (P3) |
+| Platforms | iOS, macOS, visionOS, tvOS | iOS, macOS, Mac Catalyst |
+| Metal kernels | embedded library | precompiled `default.metallib` + `ggml-tensor.metallib`; no kernel file added or removed upstream |
+| MetalKit | no longer needed by ggml-metal | `Package.swift:36` still links it; harmless |
 
 ---
 
 ## Conflicts and fork patches (P3)
 
+34 conflicted files.
+
 | File | Resolution |
 |---|---|
-| `ggml/src/ggml-cpu/arch-fallback.h` | union: our `ptq1_0` / `q1_0` / `pq2_0` aliases + upstream's `f8_e4m3_f32` aliases (ARM, s390x); x86 gets upstream's real `ggml_vec_dot_f8_e4m3_f32` |
-| `ggml/src/ggml-metal/ggml-metal-device.m` | upstream's `ggml_metal_supports_cpy_type()` + `GGML_OP_SET`; PrismML CPY rules ported into the helper (F32→PQ2_0 yes, F32→PTQ1_0 no / CPU, PQ2_0/PTQ1_0→F32/F16 yes); 2 new `wangqi modified 2026-12-07` markers |
+| `CLAUDE.md` | ours kept (upstream deleted it, #34198) |
+| `tests/test-backend-ops.cpp` | upstream's deletion (split per op group, #35075); PQ2_0 / PTQ1_0 entries and the Bonsai decode-shape MUL_MAT loops ported to `tests/test-backend-ops/{common.h,common.cpp,gemm.cpp}` |
+| `ggml.h`, `ggml-common.h`, `ggml.c`, `include/llama.h`, `ggml-cpu/quants.{c,h}`, `src/llama-quant.cpp`, `tests/test-quantize-fns.cpp`, `gguf-py/gguf/constants.py` | upstream's PTQ1_0 line + our PQ2_0 line |
+| `ggml-cpu/arch-fallback.h` | upstream; our `pq2_0` aliases stay, our `ptq1_0` aliases dropped |
+| `ggml-metal-common.cpp` | upstream (same half-open check) |
+| `kernels/conv.metal` | ours (IM2COL coalescing; #34045 never merged) + `kernel_im2col_flat_bf16` for upstream's BF16 destination |
+| `kernels/quantize.h`, `quantize.metal` | upstream's templated q4_0 family + our PQ2_0 |
+| `src/llama-kv-cache.{h,cpp}`, `llama-memory-hybrid.{h,cpp}` | both; `n_kv_vram_cells` follows upstream's `mmap_dir, filter_mmap` |
+| `src/llama-model.cpp` | upstream's refactor; tiered-KV argument re-added at the plain hybrid and in `create_memory_attn` |
+| `src/llama-model-loader.cpp` | both `get_arr` instantiations |
+| `tools/mtmd/mtmd-model.cpp` | our Unlimited-SVG block + upstream's throw instead of assert |
+| CUDA, 11 files, **not compiled** | `common.cuh` upstream (our traits moved to `quantize-types.cuh`); `convert.cu`, `dequantize.cuh`, `vecdotq.cuh`, `generate_cu_files.py`, `ggml-cuda.cu` both; `mmq-config-{ampere,pascal-dp4a,rdna2}.cuh`, `mmq.cuh` upstream + PQ2_0; `mmvq.cu` PTQ1_0 multi-column arm on upstream's loop |
 
-Patch inventory: `wangqi modified` counts equal OLD vs NEW in all 32 files except `ggml-metal-device.m` 0 → 2; root
-`CMakeLists.txt` 2 = 2, `build-xcframework-ios.sh` 22 = 22. Type ids intact. Shadowing checks (`mul_mm_tensor.metal`
-vs `64655fba1`, `deepseekocr.cpp` vs `489b7443e`, Raon-1-mini steering): no change needed. Nothing absorbed or
-restored.
+Changes without a conflict marker (P3 audit, markers `wangqi modified 2026-12-22`):
+- PTQ1_0 was defined twice after the auto-merge; our copies are removed (`ggml-common.h`, `ggml.c`, `ggml-quants.{c,h}`,
+  `ggml-cpu/{ggml-cpu.c,ops.cpp,quants.c,quants.h}`, `llama-quant.cpp`, `llama-model-loader.cpp`,
+  `tools/quantize/quantize.cpp`).
+- Upstream's PTQ1_0 exclusions in `ggml-metal-device.m` (`ggml_metal_supports_mul_mat_op`, `GET_ROWS`) are removed.
+- `build-xcframework-ios.sh`: `libvendor-wuffs.a`.
 
-## PrismML triage (`prismml/prism` 9470eb93d → e72db8db9, 71 new; none picked)
-~42 CUDA / Vulkan / Hexagon / SYCL / CI / syncs not ours. Metal decode picks (afd94dc76 PQ2_0 mat-vec, 1bea4d8d3
-PTQ1_0, 3ec9743a4 + 2e7d73614 ADD+RMS_NORM+FWHT, ad472a42c / fb8481d33 SSM_CONV, e4ec485b6 memory-range check) are
-a **separate task** (decided). qwen35 MTP assert fixes 96dd29738 / c9f31bb2f not applicable. PQ1_0 / PQ2_0M still not
-carried.
+Patch inventory:
+
+| Status | Patches |
+|---|---|
+| Absorbed | PTQ1_0 core / CPU / loader / quantize / gguf-py; Metal half-open ranges |
+| Kept | PQ2_0 everywhere (25 Metal kernel names); PTQ1_0 Metal (24), CUDA and Vulkan kernels; tiered KV; IM2COL coalescing; `_sn` decode; conv fold; flash-attention cap; token_type; Raon; deepseekocr; Unlimited-SVG; Hexagon / OpenVINO / SYCL / Vulkan deltas |
+| Kept (2026-12-12) | `llama_mlock::lock_range` in `src/llama-mmap.{h,cpp}`, `src/llama-model-loader.cpp`: with mlock, only the non-lazy tensor ranges are wired, not the whole file prefix |
+| Not ported | the fork's old `test_fwht_signed`, extra IM2COL / MUL_MAT_HADAMARD cases, its own `test_ssm_conv_state` (upstream has one) |
+| Lost | none |
+
+Marker counts: two drops, both explained (`arch-fallback.h` 1 → 0, `ggml-cuda/common.cuh` 1 → 0, moved). Published Bonsai
+files (header check): PQ2_0 = type 142 / file_type 141, PTQ1_0 = 143 / 143, compatible.
+
+`prismml/prism` was not triaged in this upgrade.
 
 ---
 
 ## New models
-None within target (≤ 4B text): the range adds no architecture. Command-R / Cohere2 / GroveMoE fixes are > 4B.
+
+Sizes from the Hugging Face listings on 2026-12-22; nothing was downloaded or run.
+
+| Model | Size | Note |
+|---|---|---|
+| Cohere Transcribe 2.0 nano | Q8_0 0.09 GB + mmproj 0.38 GB, Apache-2.0 | small ASR; needs encoder-decoder support in `LlamaAudioASR` |
+| Cohere Transcribe 2.0 | Q8_0 0.16 GB + mmproj 2.11 GB, Apache-2.0 | Mac size |
+| Aion 1.0 Instruct 2.3B | IQ4_XS 1.35 GB, MIT | iOS-sized chat model |
+| Quark 150M 1M | Q8_0 0.26 GB, Apache-2.0 | long-context curiosity, very small |
+| MiniMind-3 | 0.07 GB, Apache-2.0 | too small to be useful |
+| Reverb TTS | Q8_0 0.35 GB + mmproj 0.65 GB, **CC-BY-NC-4.0** | licence rules it out for the app |
+| NemoChonk Nano, Clef-2, Realtime1-Mini-Thinker | 95B-A7B, 55.6B, 34.7B | not for iOS |
 
 ## Opportunities (not built)
 
-| Upstream feature | Consumer that would use it | Value |
+| Upstream feature | Consumer | Value |
 |---|---|---|
-| F8_E4M3 KV cache on Metal (native FA kernels, `a0292428f`) | `LLaMa.ggmlType(from:)` + the `kv_cache_type_k/v` option lists in `ModelDetailLocalForSettingsView.swift` | half the KV memory of F16 with less loss than q8_0 on some models; needs a quality check |
-| `mtmd_context_params.image_max_tokens` | `LLaMa_MModal.swift` (set per catalogue row, e.g. PaddleOCR-VL documents) | restore detail where R1's cap hurts, or lower it on iOS to cut memory |
-| qwen35 `d2t` draft-vocab trim (`04b24aa53`) | Qwen3.5 MTP rows (`qwen3.5-4b-mtp`) | smaller MTP LM head = faster drafting, needs a re-converted head |
-| `llama_decode` -1 on oversized batch | `LLaMa.decodeChunk` could size chunks by `llama_n_batch(context)` | removes the n_ctx < n_batch failure in L1 entirely |
-| qwen4exp control vectors | — | none planned |
+| `assistant_prefix` for Qwen3-ASR | `lab_asr_inputs` (`llama-app-bridge.cpp:78`) | a language chosen by the user would be forced; today it is ignored for this model |
+| `dflash.target_feature_tap` | DFlash2 draft row | correct feature for the Qwen4 draft; needs a new file |
+| `kv_offload_dir` | `LLaMa.swift` context params, Mac | long context on sparse-attention models with less RAM |
+| `audio_resample_sinc` | `LLaMa_MModal.swift`, `LlamaAudioGen.swift` helper options | better resampling of audio input |
+| `mtmd_batch_transfer_output` | `LLaMa_MModal.swift` | keeps embeddings on the GPU if we stop using the helper |
+| Layer id equal to `n_layer` in a draft | `lab_dflash2_check`, `DFlashDraftInfo.fit` | upstream accepts it, we refuse |
+| MetalKit not needed | `Package.swift:36` | one framework less |
+| Cohere Transcribe 2.0 nano | `libs/audio/llamaaudio/` | small on-device ASR |
 
 ## Verification
-- P3: conflicts resolved, marker and type-id audit clean (`handoff-P3.md`).
-- P6 (this file): API diff of the six headers; Qwen4 MTP head `hnorm` shape read with gguf-py (`[8192]`, F32).
-- P7: bridge `Sources/`, the shim, `ai/AIChatModel*.swift`, `libs/GGUFileStructure.swift`, `ai/tool/parser/` — no
-  changed or removed symbol is used; **no forced fix**; nothing built here.
-- Pending P10: generate + tool-call sweeps vs P1; `GGUFTypeParityTests`, `ToolCallReplayTests`; vision suites on the
-  macOS host (R1); llamaaudio suites (R2); Qwen4 spec suites (L2). iOS-only effects (load-time memory of R1 / R2) need a
-  device and cannot be proven on macOS.
+- P3: conflict markers 0; four targets build with 0 warnings (276/276); all kernels compile (43/43). No model loaded.
+- P6 / P7: header diffs, bridge symbols checked against the merged headers, GGUF headers of the DFlash2 and MTP files, log
+  strings. Reading only: nothing was built or run.
+- Pending: `test-backend-ops`, `test-quantize-fns`, xcframework build, generate / tool-call / vision / audio / speculative
+  suites vs P1. iOS load memory (R2) needs a device.
 
 ## Action Items
-1. **REQUIRED**: none before building.
-2. **REQUIRED after building**: none (no session cache invalidation).
-3. **Decide** open question 1 (vision caps) after the R1 measurements.
-4. **Recommended**: P10 sweeps; R1 / R2 suites on the macOS host; one iOS device load of a vision row and zonos3-mini.
-
-## Fork patches after this upgrade
-
-| Date | Files | Change |
-|---|---|---|
-| 2026-12-12 | `src/llama-mmap.h`, `src/llama-mmap.cpp`, `src/llama-model-loader.cpp` | `llama_mlock::lock_range(offset, len)`: with mlock, the loader locks each non-lazy tensor's page-rounded range instead of `grow_to(offs + size)`, which wired the whole file prefix including lazy tensors before the last non-lazy one (Qwen4-35B-A3B: ~37 GB analytic prefix -> 23.0 GB wired delta at 8K, mmap-only 22.3 GB). Ranges are unlocked in `~impl`; the `grow_to` prefix (CPU buffers, `llama-model.cpp`) is unchanged and still not unlocked (its buffers are freed before the lock object). Markers: `llama-mmap.h` 0 -> 1, `llama-mmap.cpp` 0 -> 7, `llama-model-loader.cpp` 3 -> 4. Plan `strata-memory-fixes` Part 3. |
+1. **REQUIRED before building:** none in the app or the bridge.
+2. **REQUIRED after building:** R5 backend-op tests, since a regression there is silent.
+3. **Decide:** the DFlash2 draft file (tap key), after this upgrade.
+4. **Recommended:** R1–R4 checks; one iOS device load of a vision row.
