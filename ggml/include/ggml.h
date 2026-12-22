@@ -1,7 +1,7 @@
 #pragma once
 
 #ifdef GGML_SHARED
-#    if defined(_WIN32) && !defined(__MINGW32__)
+#    if defined(_WIN32) && !defined(__MINGW32__) && !defined(GGML_IS_DEVICE_COMPILE)
 #        ifdef GGML_BUILD
 #            define GGML_API __declspec(dllexport) extern
 #        else
@@ -263,8 +263,9 @@ extern "C" {
         // Prism-private Q2_0 at group size 128 (upstream Q2_0 is group 64). High id so it
         // slots above upstream types; type_traits is sized to COUNT (144) with 44..141 unused.
         // upstream b12015 added F8_E4M3 = 43; PrismML ids stay high // wangqi modified 2026-10-30
-        GGML_TYPE_PQ2_0 = 142,
-        GGML_TYPE_PTQ1_0 = 143, // Prism-private ternary, group 128
+        // upstream b13605 owns PTQ1_0 (#29672, same id and layout); PQ2_0 stays ours // wangqi modified 2026-12-22
+        GGML_TYPE_PQ2_0   = 142,
+        GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };
 
@@ -322,9 +323,9 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
-        // PrismML ftypes kept beside upstream's F8_E4M3 // wangqi modified 2026-10-30
-        GGML_FTYPE_MOSTLY_PQ2_0 = 128, // except 1d tensors (Prism-private group-128 Q2_0)
-        GGML_FTYPE_MOSTLY_PTQ1_0 = 129, // except 1d tensors (Prism-private group-128 ternary)
+        // PrismML PQ2_0 ftype kept beside upstream's F8_E4M3 and PTQ1_0 // wangqi modified 2026-12-22
+        GGML_FTYPE_MOSTLY_PQ2_0   = 128, // except 1d tensors (Prism-private group-128 Q2_0)
+        GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
     };
 
     // available tensor operations:
@@ -674,6 +675,22 @@ extern "C" {
     GGML_API size_t  ggml_get_mem_size       (const struct ggml_context * ctx);
     GGML_API size_t  ggml_get_max_tensor_size(const struct ggml_context * ctx);
 
+    // type of the results of the ops that compute new activations, for now only MUL_MAT and MUL_MAT_ID
+    // ggml_conv_1d, ggml_conv_2d, ggml_conv_3d and their _dw variants are built on MUL_MAT, so their results follow it too
+    // GGML_TYPE_F32 (default) or GGML_TYPE_BF16; to keep one op in F32, set F32 before it and set the type back after it
+    // not every backend supports a BF16 result or every op that reads one: check with ggml_backend_dev_supports_op before using BF16
+    GGML_API void           ggml_set_compute_type(struct ggml_context * ctx, enum ggml_type type);
+    GGML_API enum ggml_type ggml_get_compute_type(const struct ggml_context * ctx);
+
+    // change the result type of one MUL_MAT or MUL_MAT_ID op to GGML_TYPE_F32 or GGML_TYPE_BF16, for example to keep the logits in F32 in a context whose compute type is BF16:
+    //
+    //   struct ggml_tensor * logits = ggml_mul_mat(ctx, output, cur); // BF16 result
+    //   ggml_set_type(logits, GGML_TYPE_F32);                         // F32 result
+    //
+    // call it right after creating the op, before the result is used as an input: later ops take their types when they are created
+    // the result must not have memory yet (no_alloc context) and must not be a view
+    GGML_API void ggml_set_type(struct ggml_tensor * tensor, enum ggml_type type);
+
     GGML_API struct ggml_tensor * ggml_new_tensor(
             struct ggml_context * ctx,
             enum   ggml_type type,
@@ -900,6 +917,7 @@ extern "C" {
             struct ggml_tensor  * a);
 
     // argmax along rows
+    // note: on ties the returned index is implementation-dependent
     GGML_API struct ggml_tensor * ggml_argmax(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
@@ -2355,6 +2373,7 @@ extern "C" {
             struct ggml_tensor  * d,
             bool                  masked);
 
+    // sx is F32, F16 or BF16, the result has the type of sx
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
@@ -2479,6 +2498,8 @@ extern "C" {
     //   g     : [1, H_v, n_tokens, n_seqs] (scalar gate) or [S_v, H_v, n_tokens, n_seqs] (KDA)
     //   beta  : [1, H_v, n_tokens, n_seqs]
     //   state : [S_v, S_v, H_v, n_seqs] -- initial recurrent state s0
+    //
+    // q, k and v are F32 or BF16 (one type for the three), the other inputs and the output are F32
     //
     // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_v, S_v, H_v, n_seqs]
     //

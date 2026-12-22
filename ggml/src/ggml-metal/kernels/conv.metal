@@ -57,6 +57,9 @@ kernel void kernel_im2col(
 
 template [[host_name("kernel_im2col_f32")]] kernel im2col_t kernel_im2col<float>;
 template [[host_name("kernel_im2col_f16")]] kernel im2col_t kernel_im2col<half>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_im2col_bf16")]] kernel im2col_t kernel_im2col<bfloat>;
+#endif
 
 typedef void (im2col_flat_t)(
         constant ggml_metal_kargs_im2col & args,
@@ -133,6 +136,10 @@ kernel void kernel_im2col_flat(
 
 template [[host_name("kernel_im2col_flat_f32")]] kernel im2col_flat_t kernel_im2col_flat<float>;
 template [[host_name("kernel_im2col_flat_f16")]] kernel im2col_flat_t kernel_im2col_flat<half>;
+// upstream #34283 added a BF16 dst type; the host asks for kernel_im2col_flat_bf16 // wangqi modified 2026-12-22
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_im2col_flat_bf16")]] kernel im2col_flat_t kernel_im2col_flat<bfloat>;
+#endif
 
 template <typename T>
 kernel void kernel_col2im_1d(
@@ -984,6 +991,18 @@ kernel void kernel_conv_2d_dw<half>(
         uint3   tpitg[[thread_position_in_threadgroup]],
         uint3     ntg[[threads_per_threadgroup]]);
 
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_conv_2d_dw_bf16_f32")]]
+kernel void kernel_conv_2d_dw<bfloat>(
+        constant ggml_metal_kargs_conv_2d_dw & args,
+        device const char * weights,
+        device const char * src,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        uint3     ntg[[threads_per_threadgroup]]);
+#endif
+
 template [[host_name("kernel_conv_2d_dw_tiled_f32_f32")]]
 kernel void kernel_conv_2d_dw_tiled<float>(
         constant ggml_metal_kargs_conv_2d_dw & args,
@@ -1003,6 +1022,18 @@ kernel void kernel_conv_2d_dw_tiled<half>(
         uint3   tgpig[[threadgroup_position_in_grid]],
         uint3   tpitg[[thread_position_in_threadgroup]],
         uint3     ntg[[threads_per_threadgroup]]);
+
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_conv_2d_dw_tiled_bf16_f32")]]
+kernel void kernel_conv_2d_dw_tiled<bfloat>(
+        constant ggml_metal_kargs_conv_2d_dw & args,
+        device const char * weights,
+        device const char * src,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        uint3     ntg[[threads_per_threadgroup]]);
+#endif
 
 template <typename T>
 kernel void kernel_conv_3d(

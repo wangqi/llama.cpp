@@ -31,6 +31,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
+               const char * attn_mmap_dir,
+    const layer_filter_cb & filter_attn_mmap,
                  uint32_t   n_kv_vram_cells) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
@@ -53,7 +55,9 @@ llama_memory_hybrid::llama_memory_hybrid(
         nullptr,
         nullptr,
         "",
-        /* is_indexer */ false,
+        false,
+        attn_mmap_dir,
+        filter_attn_mmap,
         n_kv_vram_cells
     )),
     mem_recr(new llama_memory_recurrent(
@@ -184,6 +188,10 @@ llama_pos llama_memory_hybrid::seq_pos_min(llama_seq_id seq_id) const {
 llama_pos llama_memory_hybrid::seq_pos_max(llama_seq_id seq_id) const {
     // the max of the total cache is the min of the two caches' max values
     return std::min(mem_attn->seq_pos_max(seq_id), mem_recr->seq_pos_max(seq_id));
+}
+
+uint32_t llama_memory_hybrid::n_layers_in_file() const {
+    return mem_attn->n_layers_in_file();
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdown() const {

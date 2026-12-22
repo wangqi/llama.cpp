@@ -351,6 +351,9 @@ combine_static_libraries() {
         # (sha256 / xxhash input hashing), as upstream's build-xcframework.sh merges them # wangqi modified 2026-11-27
         "${base_dir}/${build_dir}/tools/mtmd/${release_dir}/libmtmd.a"
         "${base_dir}/${build_dir}/vendor/hash/${release_dir}/libvendor-hash.a"
+        # upstream b13605 decodes images with vendor::wuffs (a compiled library, it replaced header-only stb);
+        # libmtmd links it privately, as upstream's build-xcframework.sh merges it (#34654) # wangqi modified 2026-12-22
+        "${base_dir}/${build_dir}/vendor/wuffs/${release_dir}/libvendor-wuffs.a"
         # app bridge: force-loaded so every lab_* entry point is exported # wangqi modified 2026-11-24
         "${base_dir}/${build_dir}/tools/app-bridge/${release_dir}/libllama-app-bridge.a"
     )
