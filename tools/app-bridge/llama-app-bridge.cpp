@@ -10,6 +10,8 @@
 // speculative decoding (lab_spec_*) // wangqi modified 2026-11-24
 #include "speculative.h"
 #include "gguf.h"
+// DFlash2 input rule for untagged drafts // wangqi modified 2026-12-22
+#include "lab-spec-rules.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -648,6 +650,22 @@ extern "C" struct lab_spec * lab_spec_init(struct llama_model * tgt, struct llam
         if (s->spec == nullptr) {
             lab_err(err, err_size, "failed to initialize speculative decoding");
             return nullptr;
+        }
+        // Qwen4-35B-A3B drafts converted before dflash.target_feature_tap existed read the attention input without
+        // saying so; with the default layer input the output is right but few drafts are accepted
+        // attention input for untagged Qwen4-35B-A3B drafts // wangqi modified 2026-12-22
+        if (dflash2) {
+            char tap[32]   = { 0 };
+            char arch[128] = { 0 };
+            const bool has_tap = llama_model_meta_val_str(s->spec_init->model(), "dflash.target_feature_tap", tap, sizeof(tap)) >= 0;
+            llama_model_meta_val_str(tgt, "general.architecture", arch, sizeof(arch));
+            if (lab_dflash2_needs_attn_input(has_tap, arch, llama_model_n_embd(tgt), llama_model_n_layer(tgt))) {
+                if (llama_set_embeddings_layer_inp_attn(ctx_tgt, true)) {
+                    fprintf(stderr, "lab_spec: the DFlash2 draft names no target input; using the attention input (Qwen4-35B-A3B)\n");
+                } else {
+                    fprintf(stderr, "lab_spec: warning: the model does not expose its attention input; the DFlash2 draft runs on the layer input\n");
+                }
+            }
         }
     } catch (const std::exception & e) {
         lab_err(err, err_size, std::string("speculative init failed: ") + e.what());

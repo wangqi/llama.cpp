@@ -9,3 +9,12 @@ target_include_directories(${TARGET} PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR})
 # wangqi modified 2026-11-27
 target_link_libraries     (${TARGET} PUBLIC  llama-common llama mtmd)
 target_compile_features   (${TARGET} PRIVATE cxx_std_17)
+
+# test-spec-bridge: greedy runs through the lab_spec_* API and the selftest of its pure rules; OFF by default, so the
+# xcframework build does not change // wangqi modified 2026-12-22
+option(LLAMA_APP_BRIDGE_TESTS "llama: build test-spec-bridge (needs LLAMA_APP_BRIDGE)" OFF)
+if (LLAMA_APP_BRIDGE_TESTS)
+    add_executable(test-spec-bridge test-spec-bridge.cpp)
+    target_link_libraries(test-spec-bridge PRIVATE ${TARGET})
+    target_compile_features(test-spec-bridge PRIVATE cxx_std_17)
+endif()
