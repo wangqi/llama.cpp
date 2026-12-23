@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+llama_context * lab_spec_test_ctx_dft(lab_spec * spec); // llama-app-bridge.cpp
+
 static int selftest() {
     struct { const char * name; bool has_tap_key; const char * arch; int32_t n_embd; int32_t n_layer; bool want; } cases[] = {
         { "Qwen4-35B-A3B",               false, "qwen4exp", 2048, 40, true  },
@@ -154,6 +156,8 @@ int main(int argc, char ** argv) {
     }
     lab_spec_stats st = {};
     lab_spec_get_stats(spec, &st);
+    // draft-context decodes: a window below n_max must also save the drafting work
+    printf("DRAFT decodes=%d steps=%lld\n", (int) llama_perf_context(lab_spec_test_ctx_dft(spec)).n_eval, (long long) st.n_steps);
     printf("RESULT mode=%s n_max=%d window=%d tokens=%zu hash=%016llx steps=%lld drafted=%lld accepted=%lld acceptance=%.1f%% tok/s=%.1f\n",
            mode.c_str(), (int) st.n_max, (int) window, gen.size(), (unsigned long long) hash, (long long) st.n_steps,
            (long long) st.n_drafted, (long long) st.n_accepted,

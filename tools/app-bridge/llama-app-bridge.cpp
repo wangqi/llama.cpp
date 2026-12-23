@@ -703,6 +703,11 @@ extern "C" struct lab_spec * lab_spec_init(struct llama_model * tgt, struct llam
     return s.release();
 }
 
+// the draft context, for test-spec-bridge only (declared there, not in the header) // wangqi modified 2026-12-22
+llama_context * lab_spec_test_ctx_dft(lab_spec * spec) {
+    return spec != nullptr ? spec->ctx_dft : nullptr;
+}
+
 extern "C" void lab_spec_free(struct lab_spec * spec) {
     delete spec;
 }
