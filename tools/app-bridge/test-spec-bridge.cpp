@@ -215,7 +215,7 @@ struct stop_test {
 
     int run(const std::vector<llama_token> & p1, const std::vector<llama_token> & p2, int32_t n_predict, int32_t per_kind) {
         const int32_t n_second = 32;
-        int n_cases = 0, n_ties = 0;
+        int n_cases = 0, n_ties = 0, n_partial = 0; // stops in a partly accepted step: the case the test is for
         clear();
         std::vector<std::string> shapes;
         const turn scan = speculate(p1, n_predict, -1, &shapes);
@@ -229,6 +229,7 @@ struct stop_test {
                 continue;
             }
             n_cases++;
+            n_partial += shapes[stop].rfind("partial", 0) == 0 ? 1 : 0;
             clear();
             const turn t1  = speculate(p1, n_predict, stop);
             const int  end = kv_end();
@@ -269,8 +270,10 @@ struct stop_test {
             printf("\n");
             fflush(stdout);
         }
-        printf("stoptest: %s, %d stops, %d failed, %d near ties\n", failed == 0 && n_cases > 0 ? "PASS" : "FAIL", n_cases, failed, n_ties);
-        return failed == 0 && n_cases > 0 ? 0 : 1;
+        const bool pass = failed == 0 && n_partial > 0;
+        printf("stoptest: %s, %d stops (%d in partly accepted steps), %d failed, %d near ties\n", pass ? "PASS" : "FAIL",
+               n_cases, n_partial, failed, n_ties);
+        return pass ? 0 : 1;
     }
 };
 
@@ -409,7 +412,13 @@ int main(int argc, char ** argv) {
     lab_spec_stats st = {};
     lab_spec_get_stats(spec, &st);
     // draft-context decodes: a window below n_max must also save the drafting work
-    printf("DRAFT decodes=%d steps=%lld\n", (int) llama_perf_context(lab_spec_test_ctx_dft(spec)).n_eval, (long long) st.n_steps);
+    const int32_t n_dft = llama_perf_context(lab_spec_test_ctx_dft(spec)).n_eval;
+    printf("DRAFT decodes=%d steps=%lld\n", (int) n_dft, (long long) st.n_steps);
+    // the first draft token comes from a decode n_eval does not count, so a window of 1 leaves about none per step
+    const bool window_ok = mode != "mtp" || window != 1 || n_dft < st.n_steps;
+    if (!window_ok) {
+        printf("window: FAIL, the drafter decoded more than the window asks for\n");
+    }
     printf("RESULT mode=%s n_max=%d window=%d tokens=%zu hash=%016llx steps=%lld drafted=%lld accepted=%lld acceptance=%.1f%% tok/s=%.1f\n",
            mode.c_str(), (int) st.n_max, (int) window, gen.size(), (unsigned long long) hash, (long long) st.n_steps,
            (long long) st.n_drafted, (long long) st.n_accepted,
@@ -421,5 +430,5 @@ int main(int argc, char ** argv) {
     llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();
-    return 0;
+    return window_ok ? 0 : 1;
 }
