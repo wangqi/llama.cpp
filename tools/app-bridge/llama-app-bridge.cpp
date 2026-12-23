@@ -488,6 +488,12 @@ struct lab_spec {
     common_batch batch_tgt;
     common_batch batch_in;   // the app's llama_batch, mirrored for common_speculative_process
 
+    // the last step until lab_spec_commit ends it // wangqi modified 2026-12-22
+    bool      step_open     = false;
+    llama_pos step_beg      = 0; // position of the step's id_last
+    int32_t   step_count    = 0; // tokens the step returned = valid positions from step_beg on
+    bool      step_rejected = false; // rejected drafts follow them in the target KV
+
     lab_spec_stats stats = {};
 
     ~lab_spec() {
@@ -712,16 +718,56 @@ extern "C" void lab_spec_free(struct lab_spec * spec) {
     delete spec;
 }
 
+// the single rollback of a step, see the header // wangqi modified 2026-12-22
+extern "C" int32_t lab_spec_commit(struct lab_spec * spec, struct llama_context * ctx_tgt, int32_t n_keep) {
+    if (spec == nullptr || spec->spec == nullptr || ctx_tgt == nullptr || ctx_tgt != spec->ctx_tgt ||
+        !spec->step_open || n_keep < 1 || n_keep > spec->step_count) {
+        return LAB_SPEC_ERR_ARGS;
+    }
+    const llama_pos end = spec->step_beg + n_keep;
+
+    // the drafter goes on from the last kept token; its target rows are valid until the next target decode
+    try {
+        common_speculative_accept(spec->spec, LAB_SPEC_SEQ, (uint16_t) (n_keep - 1));
+    } catch (const std::exception & e) {
+        fprintf(stderr, "%s: %s\n", __func__, e.what());
+        return LAB_SPEC_ERR_PROCESS;
+    }
+    if ((size_t) end < spec->prompt_tgt.size()) {
+        spec->prompt_tgt.resize(end);
+    }
+    if (spec->ctx_dft != nullptr) {
+        llama_memory_seq_rm(llama_get_memory(spec->ctx_dft), LAB_SPEC_SEQ, end, -1);
+    }
+    llama_memory_t mem = llama_get_memory(ctx_tgt);
+    if (llama_memory_seq_pos_max(mem, LAB_SPEC_SEQ) + 1 > end && !llama_memory_seq_rm(mem, LAB_SPEC_SEQ, end, -1)) {
+        fprintf(stderr, "%s: the target refused to roll back to %d\n", __func__, (int) end);
+        // rejected drafts stay an error for every later call; accepted ones (checkpoint target) are the known limit
+        spec->step_open = spec->step_rejected;
+        return LAB_SPEC_ERR_ROLLBACK;
+    }
+    spec->step_open = false;
+    return 0;
+}
+
 extern "C" int32_t lab_spec_process_batch(struct lab_spec * spec, const struct llama_batch * batch) {
     if (spec == nullptr || batch == nullptr || batch->token == nullptr || batch->n_tokens <= 0) {
         return LAB_SPEC_ERR_ARGS;
     }
+    // the target has just decoded this batch on top of rejected drafts // wangqi modified 2026-12-22
+    if (spec->step_open && spec->step_rejected) {
+        fprintf(stderr, "%s: the last step was not committed, the target KV holds rejected drafts\n", __func__);
+        return LAB_SPEC_ERR_ROLLBACK;
+    }
+    spec->step_open = false;
     // speculative-simple.cpp:132-144, with the app's own batch (token entries only; mtmd media is decoded through
     // mtmd_helper_eval_chunks and never reaches here, the app runs such turns without speculation)
     auto & b = spec->batch_in;
     b.clear();
+    // positions of a batch without its own: prompt_tgt grows inside the loop, so take its size once // wangqi modified 2026-12-22
+    const llama_pos pos_beg = (llama_pos) spec->prompt_tgt.size();
     for (int32_t i = 0; i < batch->n_tokens; ++i) {
-        const llama_pos    pos = batch->pos ? batch->pos[i] : (llama_pos) spec->prompt_tgt.size() + i;
+        const llama_pos    pos = batch->pos ? batch->pos[i] : pos_beg + i;
         const llama_seq_id sid = (batch->seq_id && batch->n_seq_id && batch->n_seq_id[i] > 0) ? batch->seq_id[i][0] : LAB_SPEC_SEQ;
         const bool         out = batch->logits ? batch->logits[i] != 0 : (i == batch->n_tokens - 1);
         b.add(batch->token[i], pos, sid, out);
@@ -752,6 +798,16 @@ extern "C" void lab_spec_seq_rm(struct lab_spec * spec, int32_t p0, int32_t p1) 
     if (spec == nullptr) {
         return;
     }
+    // an uncommitted step: a cut inside its tokens commits it there; it is over once the target no longer holds
+    // anything after them // wangqi modified 2026-12-22
+    if (spec->step_open) {
+        const llama_pos end = spec->step_beg + spec->step_count;
+        if (p0 > spec->step_beg && p0 <= end && p1 < 0) {
+            lab_spec_commit(spec, spec->ctx_tgt, p0 - spec->step_beg);
+        } else if (p0 < 0 || llama_memory_seq_pos_max(llama_get_memory(spec->ctx_tgt), LAB_SPEC_SEQ) < end) {
+            spec->step_open = false;
+        }
+    }
     if (spec->ctx_dft != nullptr) {
         llama_memory_seq_rm(llama_get_memory(spec->ctx_dft), LAB_SPEC_SEQ, p0 < 0 ? -1 : p0, p0 < 0 ? -1 : p1);
     }
@@ -778,6 +834,12 @@ extern "C" int32_t lab_spec_step(struct lab_spec * spec, struct llama_context * 
     }
     if (cap < spec->stats.n_max + 1) {
         return LAB_SPEC_ERR_CAP;
+    }
+    // never decode on top of an uncommitted step: n_past says how much of it the caller kept // wangqi modified 2026-12-22
+    if (spec->step_open && lab_spec_commit(spec, ctx_tgt, n_past - spec->step_beg) != 0) {
+        fprintf(stderr, "%s: the last step (%d tokens at %d) cannot be committed to n_past %d\n", __func__,
+                (int) spec->step_count, (int) spec->step_beg, (int) n_past);
+        return LAB_SPEC_ERR_ROLLBACK;
     }
     llama_context * ctx_dft = spec->ctx_dft;
     auto & prompt_tgt = spec->prompt_tgt;
@@ -970,8 +1032,8 @@ extern "C" int32_t lab_spec_step(struct lab_spec * spec, struct llama_context * 
             }
 
             // speculative-simple.cpp:296-341: full acceptance
-            common_speculative_accept(spec->spec, LAB_SPEC_SEQ, (uint16_t) (ids.size() - 1));
-
+            // common_speculative_accept and the seq_rm of both contexts moved to lab_spec_commit: only the caller
+            // knows how many tokens it keeps // wangqi modified 2026-12-22
             spec->stats.n_steps++;
             // review fix E-M1: a forced re-decode was counted on its first pass // wangqi modified 2026-11-25
             if (!redecode) {
@@ -979,18 +1041,18 @@ extern "C" int32_t lab_spec_step(struct lab_spec * spec, struct llama_context * 
                 spec->stats.n_accepted += (int64_t) n_match;
             }
 
+            // open the step for lab_spec_commit // wangqi modified 2026-12-22
+            spec->step_open     = true;
+            spec->step_beg      = pos;
+            spec->step_count    = (int32_t) ids.size();
+            spec->step_rejected = n_draft + 1 > ids.size();
+
             for (size_t k = 0; k < ids.size(); ++k) {
                 prompt_tgt.push_back(id_last);
                 id_last = ids[k];
             }
-            pos = (llama_pos) prompt_tgt.size();
 
             draft.clear();
-
-            llama_memory_seq_rm(llama_get_memory(ctx_tgt), LAB_SPEC_SEQ, pos, -1);
-            if (ctx_dft) {
-                llama_memory_seq_rm(llama_get_memory(ctx_dft), LAB_SPEC_SEQ, pos, -1);
-            }
 
             if ((int32_t) ids.size() > cap) {
                 return LAB_SPEC_ERR_CAP;

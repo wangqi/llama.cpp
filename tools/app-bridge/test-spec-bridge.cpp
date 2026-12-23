@@ -2,9 +2,15 @@
 // Fork-owned file, built only with LLAMA_APP_BRIDGE_TESTS=ON. // wangqi modified 2026-12-22
 //
 //   test-spec-bridge selftest
-//   test-spec-bridge --model T.gguf --mode mtp|dflash2 [--draft D.gguf] --prompt-file P [--n-max 4] [--window 0]
+//   test-spec-bridge --model T.gguf --mode mtp|dflash2|draft [--draft D.gguf] --prompt-file P [--n-max 4] [--window 0]
 //                    [--n-predict 200] [--out text.txt]
+//   test-spec-bridge stoptest --model T.gguf --mode mtp|dflash2|draft [--draft D.gguf] --prompt-file P [--n-max 4]
+//                    [--n-predict 200] [--per-kind 2]
 //
+// stoptest: two chat turns; turn 1 is stopped at positions inside partly and fully accepted steps (--per-kind of each
+// shape, 0 = every position), the KV end is checked, then turn 2 runs on the kept context and is compared with a plain
+// run (no speculation) of the same two turns. With --mode draft on a hybrid target (checkpoints) a stop inside an
+// accepted run fails: the known limit. The prompt file is the user text of turn 1 (chat markup is added).
 // --window caps the draft tokens per step below the loaded n-max, through the step budget as the app does (0 = off).
 // The prompt file is used as is; chat markup in it is parsed.
 #include "lab-spec-rules.h"
@@ -13,10 +19,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -48,13 +57,231 @@ static int die(const std::string & msg) {
     return 1;
 }
 
+// stop inside an accepted run // wangqi modified 2026-12-22
+struct stop_test {
+    llama_context     * ctx;
+    lab_spec          * spec;
+    llama_sampler     * chain;
+    const llama_vocab * vocab;
+    int32_t             n_max;
+
+    struct turn {
+        std::vector<llama_token> gen;
+        std::vector<float>       margin; // plain runs: top-1 minus top-2 logit of every token
+        bool        ok = false;
+        std::string shape;               // the stopped step: accepted/drafted, and the stop index in it
+        int32_t     kv_want = 0;
+    };
+
+    int32_t kv_end() const { return llama_memory_seq_pos_max(llama_get_memory(ctx), 0) + 1; }
+
+    void clear() {
+        llama_memory_clear(llama_get_memory(ctx), true);
+        lab_spec_seq_rm(spec, -1, -1);
+    }
+
+    bool is_eog(llama_token t) const { return llama_vocab_is_eog(vocab, t); }
+
+    // decode at the KV end with explicit positions, as the app does; mirror = the drafter follows
+    bool feed(std::vector<llama_token> toks, bool mirror) {
+        const int32_t n_batch = (int32_t) llama_n_batch(ctx);
+        for (int32_t i = 0; i < (int32_t) toks.size(); i += n_batch) {
+            llama_batch b = llama_batch_get_one(toks.data() + i, std::min(n_batch, (int32_t) toks.size() - i));
+            std::vector<llama_pos> pos(b.n_tokens);
+            std::iota(pos.begin(), pos.end(), kv_end());
+            b.pos = pos.data();
+            if (llama_decode(ctx, b) != 0 || (mirror && lab_spec_process_batch(spec, &b) != 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    float margin() const {
+        const float * l = llama_get_logits_ith(ctx, -1);
+        float a = -INFINITY, b = -INFINITY;
+        for (int32_t i = 0; i < llama_vocab_n_tokens(vocab); ++i) {
+            if (l[i] > a) { b = a; a = l[i]; } else if (l[i] > b) { b = l[i]; }
+        }
+        return a - b;
+    }
+
+    turn plain(const std::vector<llama_token> & prompt, int32_t n_predict) {
+        turn t;
+        if (!feed(prompt, false)) {
+            return t;
+        }
+        while (true) {
+            t.margin.push_back(margin());
+            t.gen.push_back(llama_sampler_sample(chain, ctx, -1));
+            if ((int32_t) t.gen.size() >= n_predict || is_eog(t.gen.back())) {
+                break;
+            }
+            if (!feed({ t.gen.back() }, false)) {
+                return t;
+            }
+        }
+        t.ok = true;
+        return t;
+    }
+
+    // speculative turn; stop >= 1: stop on generated token `stop` (not decoded, as in the app)
+    turn speculate(const std::vector<llama_token> & prompt, int32_t n_predict, int32_t stop,
+                   std::vector<std::string> * shapes = nullptr) {
+        turn t;
+        if (!feed(prompt, true)) {
+            return t;
+        }
+        t.gen.push_back(llama_sampler_sample(chain, ctx, -1));
+        if (shapes) {
+            shapes->push_back("");
+        }
+        std::vector<int32_t> ids(n_max + 2);
+        while ((int32_t) t.gen.size() < n_predict && !is_eog(t.gen.back())) {
+            const int32_t n_past = kv_end();
+            lab_spec_stats s0 = {}, s1 = {};
+            lab_spec_get_stats(spec, &s0);
+            const int32_t n = lab_spec_step(spec, ctx, chain, t.gen.back(), n_past, n_predict - (int32_t) t.gen.size(),
+                                            ids.data(), (int32_t) ids.size());
+            if (n <= 0) {
+                fprintf(stderr, "lab_spec_step failed: %d\n", (int) n);
+                return t;
+            }
+            lab_spec_get_stats(spec, &s1);
+            const int d = (int) (s1.n_drafted - s0.n_drafted), a = (int) (s1.n_accepted - s0.n_accepted);
+            for (int32_t j = 0; j < n; ++j) {
+                t.gen.push_back(ids[j]);
+                const std::string shape = std::string(a == d ? "full " : "partial ") + std::to_string(a) + "/" +
+                        std::to_string(d) + (is_eog(ids[n - 1]) ? " eog" : "") + " stop at " + std::to_string(j);
+                if (shapes) {
+                    shapes->push_back(shape);
+                }
+                if ((int32_t) t.gen.size() - 1 == stop) {
+                    t.shape   = shape;
+                    t.kv_want = n_past + 1 + j;
+                    t.ok      = trim(n_past, 1 + j);
+                    return t;
+                }
+            }
+            if (!trim(n_past, n)) {
+                return t;
+            }
+        }
+        t.ok = true;
+        return t;
+    }
+
+    // the step decoded at n_past; keep n_keep of its positions
+    bool trim(int32_t n_past, int32_t n_keep) {
+        return lab_spec_commit(spec, ctx, n_keep) == 0 && kv_end() == n_past + n_keep;
+    }
+
+    // a caller that never commits: the next step does it, and a batch decoded on rejected drafts is refused
+    bool guards(const std::vector<llama_token> & p1, const turn & want, int32_t n_predict) {
+        clear();
+        std::vector<llama_token> gen;
+        if (!feed(p1, true)) {
+            return false;
+        }
+        gen.push_back(llama_sampler_sample(chain, ctx, -1));
+        std::vector<int32_t> ids(n_max + 2);
+        int32_t n_past = (int32_t) p1.size();
+        int n_refused = 0;
+        bool ok = lab_spec_commit(spec, ctx, 1) == LAB_SPEC_ERR_ARGS; // no step yet
+        while (ok && (int32_t) gen.size() < n_predict && !is_eog(gen.back())) {
+            const int32_t n = lab_spec_step(spec, ctx, chain, gen.back(), n_past, n_predict - (int32_t) gen.size(),
+                                            ids.data(), (int32_t) ids.size());
+            if (n <= 0) {
+                return false;
+            }
+            gen.insert(gen.end(), ids.begin(), ids.begin() + n);
+            n_past += n;
+            ok = lab_spec_commit(spec, ctx, 0) == LAB_SPEC_ERR_ARGS && lab_spec_commit(spec, ctx, n + 1) == LAB_SPEC_ERR_ARGS;
+            if (kv_end() > n_past) {
+                llama_token t = gen.back();
+                llama_batch b = llama_batch_get_one(&t, 1);
+                ok = ok && lab_spec_process_batch(spec, &b) == LAB_SPEC_ERR_ROLLBACK;
+                n_refused++;
+            }
+        }
+        const bool same = gen == want.gen;
+        lab_spec_stats st = {};
+        lab_spec_get_stats(spec, &st);
+        ok = ok && (st.use_ckpt_tgt == 1 || n_refused > 0); // a checkpoint target keeps no rejected drafts
+        printf("%s no commit: tokens %s, %d uncommitted batches refused\n", ok && same ? "ok  " : "FAIL",
+               same ? "equal" : "differ", n_refused);
+        return ok && same;
+    }
+
+    int run(const std::vector<llama_token> & p1, const std::vector<llama_token> & p2, int32_t n_predict, int32_t per_kind) {
+        const int32_t n_second = 32;
+        int n_cases = 0, n_ties = 0;
+        clear();
+        std::vector<std::string> shapes;
+        const turn scan = speculate(p1, n_predict, -1, &shapes);
+        if (!scan.ok) {
+            return die("the scan turn failed");
+        }
+        int failed = guards(p1, scan, n_predict) ? 0 : 1;
+        std::map<std::string, int> seen;
+        for (int32_t stop = 1; stop < (int32_t) scan.gen.size(); ++stop) {
+            if (per_kind > 0 && seen[shapes[stop]]++ >= per_kind) {
+                continue;
+            }
+            n_cases++;
+            clear();
+            const turn t1  = speculate(p1, n_predict, stop);
+            const int  end = kv_end();
+            turn t2;
+            if (t1.ok) {
+                t2 = speculate(p2, n_second, -1);
+            }
+            // the same two turns without speculation, on the tokens the stopped turn kept
+            clear();
+            std::vector<llama_token> kept = p1;
+            kept.insert(kept.end(), t1.gen.begin(), t1.gen.end() - 1);
+            turn ref;
+            if (feed(p1, false)) {
+                bool ok = true;
+                for (size_t i = p1.size(); ok && i < kept.size(); ++i) {
+                    ok = feed({ kept[i] }, false);
+                }
+                if (ok) {
+                    ref = plain(p2, n_second);
+                }
+            }
+            const size_t n = std::min(t2.gen.size(), ref.gen.size());
+            size_t k = 0;
+            while (k < n && t2.gen[k] == ref.gen[k]) {
+                k++;
+            }
+            const bool same   = t2.gen == ref.gen;
+            const bool tie    = !same && k < ref.margin.size() && ref.margin[k] < 0.25f;
+            const bool kv_ok  = end == t1.kv_want && end == (int) kept.size();
+            const bool passed = t1.ok && t2.ok && ref.ok && kv_ok && (same || tie);
+            failed += passed ? 0 : 1;
+            n_ties += tie ? 1 : 0;
+            printf("%s token %3d, %-26s KV end %d, kept %zu, turn 2 %s", passed ? "ok  " : "FAIL", (int) stop,
+                   (t1.shape + ":").c_str(), end, kept.size(), !t1.ok || !t2.ok ? "failed" : same ? "equal" : "differs");
+            if (!same && t2.ok && k < ref.margin.size()) {
+                printf(" at token %zu, margin %.3f", k, (double) ref.margin[k]);
+            }
+            printf("\n");
+            fflush(stdout);
+        }
+        printf("stoptest: %s, %d stops, %d failed, %d near ties\n", failed == 0 && n_cases > 0 ? "PASS" : "FAIL", n_cases, failed, n_ties);
+        return failed == 0 && n_cases > 0 ? 0 : 1;
+    }
+};
+
 int main(int argc, char ** argv) {
     if (argc == 2 && std::string(argv[1]) == "selftest") {
         return selftest();
     }
     std::string model_path, draft_path, mode, prompt_file, out_file;
-    int32_t n_max = 4, window = 0, n_predict = 200;
-    for (int i = 1; i < argc; i += 2) {
+    int32_t n_max = 4, window = 0, n_predict = 200, per_kind = 2;
+    const bool stoptest = argc > 1 && std::string(argv[1]) == "stoptest";
+    for (int i = stoptest ? 2 : 1; i < argc; i += 2) {
         const std::string a = argv[i];
         if (i + 1 >= argc) {
             return die("missing value for " + a);
@@ -68,19 +295,25 @@ int main(int argc, char ** argv) {
         else if (a == "--n-max")       { n_max       = atoi(v); }
         else if (a == "--window")      { window      = atoi(v); }
         else if (a == "--n-predict")   { n_predict   = atoi(v); }
+        else if (a == "--per-kind")    { per_kind    = atoi(v); }
         else { return die("unknown argument " + a); }
     }
-    if (model_path.empty() || prompt_file.empty() || (mode != "mtp" && mode != "dflash2") || n_max < 1 || n_predict < 1) {
-        return die("need --model, --prompt-file, --mode mtp|dflash2, --n-max >= 1 and --n-predict >= 1");
+    if (model_path.empty() || prompt_file.empty() || (mode != "mtp" && mode != "dflash2" && mode != "draft") || n_max < 1 || n_predict < 1) {
+        return die("need --model, --prompt-file, --mode mtp|dflash2|draft, --n-max >= 1 and --n-predict >= 1");
     }
     std::ifstream pf(prompt_file, std::ios::binary);
-    const std::string prompt((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+    std::string prompt((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
     if (prompt.empty()) {
         return die("empty or unreadable prompt file " + prompt_file);
     }
 
+    const std::string answer = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    if (stoptest) {
+        prompt = "<|im_start|>user\n" + prompt + answer;
+    }
+
     lab_spec_params sp = lab_spec_default_params();
-    sp.mode       = mode == "mtp" ? LAB_SPEC_MODE_MTP : LAB_SPEC_MODE_DFLASH2;
+    sp.mode       = mode == "mtp" ? LAB_SPEC_MODE_MTP : mode == "draft" ? LAB_SPEC_MODE_DRAFT : LAB_SPEC_MODE_DFLASH2;
     sp.n_max      = n_max;
     sp.draft_path = draft_path.empty() ? nullptr : draft_path.c_str();
 
@@ -102,7 +335,7 @@ int main(int argc, char ** argv) {
     tokens.resize(n_prompt);
 
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx   = (uint32_t) (n_prompt + n_predict + n_max + 64);
+    cp.n_ctx   = (uint32_t) (n_prompt + n_predict + n_max + (stoptest ? 256 : 64));
     cp.n_batch = 512;
     lab_spec_context_params(&sp, model, &cp);
     llama_context * ctx = llama_init_from_model(model, cp);
@@ -116,6 +349,22 @@ int main(int argc, char ** argv) {
     }
     llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+
+    if (stoptest) {
+        const std::string second = "<|im_end|>\n<|im_start|>user\nNow say the same in one short sentence." + answer;
+        std::vector<llama_token> tokens2(second.size() + 16);
+        tokens2.resize(std::max(0, llama_tokenize(vocab, second.data(), (int32_t) second.size(), tokens2.data(),
+                                                  (int32_t) tokens2.size(), false, true)));
+        lab_spec_stats st = {};
+        lab_spec_get_stats(spec, &st);
+        const int rc = stop_test{ ctx, spec, chain, vocab, st.n_max }.run(tokens, tokens2, n_predict, per_kind);
+        llama_sampler_free(chain);
+        lab_spec_free(spec);
+        llama_free(ctx);
+        llama_model_free(model);
+        llama_backend_free();
+        return rc;
+    }
 
     const int32_t n_batch = (int32_t) llama_n_batch(ctx);
     for (int32_t i = 0; i < n_prompt; i += n_batch) {
@@ -140,6 +389,9 @@ int main(int argc, char ** argv) {
         }
         gen.insert(gen.end(), ids.begin(), ids.begin() + n);
         n_past += n;
+        if (lab_spec_commit(spec, ctx, n) != 0) {
+            return die("lab_spec_commit failed");
+        }
     }
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 

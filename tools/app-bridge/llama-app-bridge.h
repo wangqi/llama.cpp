@@ -76,6 +76,8 @@ void lab_audio_context_params(const struct llama_model * model, struct llama_con
 #define LAB_SPEC_ERR_PROCESS (-3) // the drafter could not process the batch
 #define LAB_SPEC_ERR_CKPT    (-4) // a checkpoint could not be restored, or the step did not settle
 #define LAB_SPEC_ERR_CAP     (-5) // out_ids cap smaller than n_max + 1
+// one rollback per step // wangqi modified 2026-12-22
+#define LAB_SPEC_ERR_ROLLBACK (-6) // a step's extra tokens could not be, or were not, removed from the target KV
 
 struct lab_spec;
 
@@ -127,17 +129,29 @@ int32_t lab_spec_process_batch(struct lab_spec * spec, const struct llama_batch 
 
 // Keep the drafter's memory in step when the app trims the target KV of seq 0: [p0, p1), p1 < 0 = to the end,
 // p0 < 0 = everything.
+// To drop tokens of the last step call lab_spec_commit instead, it trims both contexts. // wangqi modified 2026-12-22
 void lab_spec_seq_rm(struct lab_spec * spec, int32_t p0, int32_t p1);
 
 // One speculative step. id_last is the token the app sampled last and has NOT decoded; n_past the number of
 // positions in the target KV (id_last goes at n_past). n_budget caps the tokens this step may return (-1 = none).
 // Drafts, decodes [id_last, drafts...] on the target, samples with llama_sampler_sample(chain, ctx, i) and keeps
 // the drafts the chain agrees with; on a partial acceptance with checkpoints it restores the target KV, the draft
-// state and the chain, and re-decodes the accepted run inside this call. On return the target KV holds n_past +
-// count positions (id_last and the accepted drafts); out_ids[count - 1] is sampled and not decoded (the next
-// id_last). Every returned token was accepted by the chain. Returns count (>= 1) or LAB_SPEC_ERR_*.
+// state and the chain, and re-decodes the accepted run inside this call. out_ids[count - 1] is sampled and not
+// decoded (the next id_last). Every returned token was accepted by the chain. Returns count (>= 1) or LAB_SPEC_ERR_*.
+// rollback moved to lab_spec_commit // wangqi modified 2026-12-22
+// On return the target KV starts with the n_past + count positions of id_last and the accepted drafts, and may still
+// hold the rejected drafts after them: call lab_spec_commit before anything else decodes on the target. A next
+// lab_spec_step commits an uncommitted step to its own n_past.
 int32_t lab_spec_step(struct lab_spec * spec, struct llama_context * ctx_tgt, struct llama_sampler * chain,
                       int32_t id_last, int32_t n_past, int32_t n_budget, int32_t * out_ids, int32_t cap);
+
+// End the last lab_spec_step once the caller knows how many of its tokens it keeps: n_keep positions from the step's
+// n_past on (1 = id_last only, count = the whole step; a stop on out_ids[j], which is not decoded, keeps 1 + j). The
+// target and the drafter are cut there. A recurrent target allows one rollback per decode, so it happens only here.
+// Returns 0; LAB_SPEC_ERR_ARGS without a step to commit or for n_keep outside 1..count; LAB_SPEC_ERR_ROLLBACK when the
+// target refused (a checkpoint target after a stop inside an accepted run: the tokens stay in its KV).
+// wangqi modified 2026-12-22
+int32_t lab_spec_commit(struct lab_spec * spec, struct llama_context * ctx_tgt, int32_t n_keep);
 
 void lab_spec_get_stats(const struct lab_spec * spec, struct lab_spec_stats * out);
 
