@@ -2,7 +2,7 @@
 // Fork-owned file, built only with LLAMA_APP_BRIDGE_TESTS=ON. // wangqi modified 2026-12-22
 //
 //   test-spec-bridge selftest
-//   test-spec-bridge --model T.gguf --mode mtp|dflash2|draft [--draft D.gguf] --prompt-file P [--n-max 4] [--window 0]
+//   test-spec-bridge --model T.gguf --mode off|mtp|dflash2|draft [--draft D.gguf] --prompt-file P [--n-max 4] [--window 0]
 //                    [--n-predict 200] [--out text.txt]
 //   test-spec-bridge stoptest --model T.gguf --mode mtp|dflash2|draft [--draft D.gguf] --prompt-file P [--n-max 4]
 //                    [--n-predict 200] [--per-kind 2]
@@ -282,6 +282,7 @@ int main(int argc, char ** argv) {
         return selftest();
     }
     std::string model_path, draft_path, mode, prompt_file, out_file;
+    llama_lazy_mode lazy = LLAMA_LAZY_MODE_AUTO;
     int32_t n_max = 4, window = 0, n_predict = 200, per_kind = 2;
     const bool stoptest = argc > 1 && std::string(argv[1]) == "stoptest";
     for (int i = stoptest ? 2 : 1; i < argc; i += 2) {
@@ -294,6 +295,7 @@ int main(int argc, char ** argv) {
         else if (a == "--draft")       { draft_path  = v; }
         else if (a == "--mode")        { mode        = v; }
         else if (a == "--prompt-file") { prompt_file = v; }
+        else if (a == "--lazy")        { lazy        = std::string(v) == "on" ? LLAMA_LAZY_MODE_ON : std::string(v) == "off" ? LLAMA_LAZY_MODE_OFF : LLAMA_LAZY_MODE_AUTO; }
         else if (a == "--out")         { out_file    = v; }
         else if (a == "--n-max")       { n_max       = atoi(v); }
         else if (a == "--window")      { window      = atoi(v); }
@@ -301,8 +303,8 @@ int main(int argc, char ** argv) {
         else if (a == "--per-kind")    { per_kind    = atoi(v); }
         else { return die("unknown argument " + a); }
     }
-    if (model_path.empty() || prompt_file.empty() || (mode != "mtp" && mode != "dflash2" && mode != "draft") || n_max < 1 || n_predict < 1) {
-        return die("need --model, --prompt-file, --mode mtp|dflash2|draft, --n-max >= 1 and --n-predict >= 1");
+    if (model_path.empty() || prompt_file.empty() || (mode != "mtp" && mode != "dflash2" && mode != "draft" && (mode != "off" || stoptest)) || n_max < 1 || n_predict < 1) {
+        return die("need --model, --prompt-file, --mode off|mtp|dflash2|draft (stoptest: not off), --n-max >= 1 and --n-predict >= 1");
     }
     std::ifstream pf(prompt_file, std::ios::binary);
     std::string prompt((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
@@ -316,13 +318,16 @@ int main(int argc, char ** argv) {
     }
 
     lab_spec_params sp = lab_spec_default_params();
-    sp.mode       = mode == "mtp" ? LAB_SPEC_MODE_MTP : mode == "draft" ? LAB_SPEC_MODE_DRAFT : LAB_SPEC_MODE_DFLASH2;
+    sp.mode       = mode == "mtp" ? LAB_SPEC_MODE_MTP : mode == "draft" ? LAB_SPEC_MODE_DRAFT :
+                    mode == "off" ? LAB_SPEC_MODE_OFF : LAB_SPEC_MODE_DFLASH2;
+    const bool off = mode == "off"; // plain decoding, the speed baseline
     sp.n_max      = n_max;
     sp.draft_path = draft_path.empty() ? nullptr : draft_path.c_str();
 
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
     lab_spec_model_params(&sp, &mp);
+    mp.lazy_mode = lazy;
     llama_model * model = llama_model_load_from_file(model_path.c_str(), mp);
     if (model == nullptr) {
         return die("cannot load the model");
@@ -346,8 +351,8 @@ int main(int argc, char ** argv) {
         return die("cannot create the context");
     }
     char err[512] = {};
-    lab_spec * spec = lab_spec_init(model, ctx, &sp, err, sizeof(err));
-    if (spec == nullptr) {
+    lab_spec * spec = off ? nullptr : lab_spec_init(model, ctx, &sp, err, sizeof(err));
+    if (spec == nullptr && !off) {
         return die(std::string("lab_spec_init: ") + err);
     }
     llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
@@ -372,7 +377,7 @@ int main(int argc, char ** argv) {
     const int32_t n_batch = (int32_t) llama_n_batch(ctx);
     for (int32_t i = 0; i < n_prompt; i += n_batch) {
         llama_batch b = llama_batch_get_one(tokens.data() + i, std::min(n_batch, n_prompt - i));
-        if (llama_decode(ctx, b) != 0 || lab_spec_process_batch(spec, &b) != 0) {
+        if (llama_decode(ctx, b) != 0 || (!off && lab_spec_process_batch(spec, &b) != 0)) {
             return die("prompt decode failed");
         }
     }
@@ -382,6 +387,14 @@ int main(int argc, char ** argv) {
     std::vector<int32_t> ids(n_max + 2);
     const auto t0 = std::chrono::steady_clock::now();
     while ((int32_t) gen.size() < n_predict && !llama_vocab_is_eog(vocab, gen.back())) {
+        if (off) {
+            llama_token last = gen.back();
+            if (llama_decode(ctx, llama_batch_get_one(&last, 1)) != 0) {
+                return die("plain decode failed");
+            }
+            gen.push_back(llama_sampler_sample(chain, ctx, -1));
+            continue;
+        }
         int32_t budget = n_predict - (int32_t) gen.size();
         if (window > 0) {
             budget = std::min(budget, window + 1);
@@ -410,9 +423,11 @@ int main(int argc, char ** argv) {
         std::ofstream(out_file, std::ios::binary) << text;
     }
     lab_spec_stats st = {};
-    lab_spec_get_stats(spec, &st);
+    if (!off) {
+        lab_spec_get_stats(spec, &st);
+    }
     // draft-context decodes: a window below n_max must also save the drafting work
-    const int32_t n_dft = llama_perf_context(lab_spec_test_ctx_dft(spec)).n_eval;
+    const int32_t n_dft = off ? 0 : llama_perf_context(lab_spec_test_ctx_dft(spec)).n_eval;
     printf("DRAFT decodes=%d steps=%lld\n", (int) n_dft, (long long) st.n_steps);
     // the first draft token comes from a decode n_eval does not count, so a window of 1 leaves about none per step
     const bool window_ok = mode != "mtp" || window != 1 || n_dft < st.n_steps;
@@ -426,7 +441,9 @@ int main(int argc, char ** argv) {
            (double) (gen.size() - 1) / sec);
 
     llama_sampler_free(chain);
-    lab_spec_free(spec);
+    if (!off) {
+        lab_spec_free(spec);
+    }
     llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();
