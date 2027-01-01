@@ -277,6 +277,19 @@ Docling files made from early versions of the upstream pull request are rejected
 | Granite Docling V2 | document scanner, OCR rows | structured document OCR in a small model |
 | `dflash.target_feature_tap` (from b13605) | DFlash2 draft row | still open |
 
+## Regression results (2027-01-01, against the baseline at 04641370b3)
+
+| Mode | Baseline | This version |
+|---|---|---|
+| Generate, iOS catalogue | 55 / 0 / 0 | 55 / 0 / 0 |
+| Tool call, iOS catalogue | 30 / 0 / 12 | 31 / 0 / 11 |
+| Generate, Mac catalogue | 43 / 0 / 0 | 43 / 0 / 0 |
+| Tool call, Mac catalogue | 33 / 0 / 10 | 34 / 0 / 9 |
+| Speculative, llama audio | 2 / 0 / 0, 10 / 0 / 0 | same |
+| Mac real-model suites | 18 passed, 1 skipped (Youtu-VL has no mmproj) | same |
+
+Passed / failed / skipped. Not measured: host memory of graph arenas on an iPhone (R1).
+
 ## Verification
 - P3: 0 conflict markers; llama-completion, llama-quantize, llama-speculative-simple, llama-app-bridge, test-spec-bridge, test-backend-ops,
   test-quantize-fns and all Metal kernels build with 0 errors; iOS 18 syntax-only compile of four files passes. Nothing was run.
