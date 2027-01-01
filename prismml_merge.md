@@ -237,6 +237,29 @@ Check, on a machine with a Metal GPU, also with `GGML_METAL_TENSOR_ENABLE=1`:
 `test-backend-ops -b MTL0 -o MUL_MAT -p "pq2_0|ptq1_0"` (112/112 here; quantized src0 with F16 src1 is "not supported" for every
 quant type), then the same for `MUL_MAT_ID`, `GET_ROWS` and `CPY`.
 
+### The b13879 merge (2026-12-31): no PrismML conflict on Metal, CUDA mat-vec moved to config rows
+
+- **Metal:** only `ggml-metal/CMakeLists.txt` conflicted. Take upstream's `METAL_OS_MIN` / `-mtargetos` rework and keep our
+  `GGML_METAL_LIB_TARGETOS` condition and `GGML_METAL_LIB_BF16` block. Upstream's alignment fixes (`0dc1839057`, `d360e91ee6`) are in host
+  code, so PQ2_0 / PTQ1_0 mat-mul goes through them. Upstream's two PTQ1_0 exclusions did not come back.
+- **CUDA (not compiled):** the `VDR_*_MMVQ` defines are gone. A type without a row in `mmvq-config-<arch>.cuh` silently loses the mat-vec path,
+  so PQ2_0 / PTQ1_0 rows, copied from Q2_0, are in all 19 files, and both types are in `mmvq-config.cuh` `get_vec_dot()`. In `mmvq.cu` keep
+  our two `CASE` lines and the PTQ1_0 multi-column arm.
+- **Tiered KV** conflicted in `common/arg.cpp` and `common/common.cpp` only: keep both sides.
+
+Triage of `38ae4abd3..92e6ee6e9` (63 non-merge commits outside upstream). The next triage starts from `92e6ee6e9`. One pick was added on top: `e1adb85bea`.
+
+| PrismML | What | Verdict |
+|---|---|---|
+| `e1adb85bea` | Metal: no conv fold when the window is read after SSM_CONV | **Carried** (`[PrismML] Carry PrismML e1adb85bea`), correctness. Our `ggml_metal_conv_fold_detect` (from `ad472a42c` / `f8991e696`) has the same early exit, and Inkling 2 Mini, a Mac catalogue row, reads the window again. `SHORT_CONV` failed 2 of 82 cases before, 0 after. Check: `test-backend-ops -b MTL0 -o SHORT_CONV`; `GGML_METAL_CONV_FOLD=0` avoids it |
+| `7cb250da85` | Metal: probe input cooperative tensors before the PQ2_0 `fewrow` kernel | not needed, we do not carry `fewrow` |
+| `b5206dcf1c`, `1a7c318738`, `868a023f0d` | recurrent rollback bound, state clear with a fill, strided qwen35 gate | not needed: our tree already has upstream's form of the first two and not the GLU op of the third |
+| `3d1a589e92`, `e1455c69ba`, `720a73673f` | Metal: PQ2_0 / PTQ1_0 mat-vec for 2 to 3 columns, opt-in | speed for speculation only; we ship no Bonsai draft |
+| `5a5fcc6b79`, `9cc158d084`, `53b7481bd6`, `658c4e15c2` | CPU: PTQ1_0 repack for ARM | speed of PTQ1_0 on the CPU; no catalogue row uses PTQ1_0 |
+| `3ec6b614d2`, `c4b0244725` | new type `PTQ1_G` (Muse Glimmer) | no shipped model; **a GGUF in this type will not load here** |
+| `303dd563a9`, `d7d95288dc`, `084869c445` | DFlash2 draft trees with a tree operation | a feature, not a fix |
+| the rest | SYCL, CUDA, Vulkan, AMX, server, tests, CI, docs | not built or not ours |
+
 ### Vulkan is declined on purpose
 
 `ggml-vulkan.cpp` and the Vulkan shaders conflicted heavily. We build no Vulkan backend for any
